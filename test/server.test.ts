@@ -19,8 +19,8 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		await cp(new URL(`node_modules/${pkg}`, root), `${folder}/node_modules/${pkg}`, { recursive: true });
 	const { model, mock } = fixture();
 	t.mock.method(globalThis, "fetch", mock);
-	process.env.ROAM_OIDC_1_CLIENT_ID = "testing";
-	process.env.ROAM_OIDC_1_CLIENT_SECRET = "fixture";
+	process.env.ROAM_OIDC_CLIENT_ID = "testing";
+	process.env.ROAM_OIDC_CLIENT_SECRET = "fixture";
 	const server = await testServer({ plugins: [folder] }, context);
 	try {
 		const url = `http://127.0.0.1:${server.port}${base}`;
@@ -31,7 +31,7 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		const guest = await person(server, { name: "No roles" }, context);
 		const admin = await server.client(primary, context);
 		const other = await server.client(guest, context);
-		const settings = { origin: "https://pi.example", providers: [{ slot: "1", label: "Google", issuer }] };
+		const settings = { origin: "https://pi.example", label: "Google", issuer };
 		const binding = { person: primary.person, issuer, sub: "example" };
 		await admin.root(async (ctx) => {
 			const api = await ctx.get(Account, {});
@@ -56,9 +56,10 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 			json: async () => null,
 			origin: settings.origin,
 			nonce: "example",
-			query: new URLSearchParams("slot=1"),
+			query: new URLSearchParams(),
 			headers: new Headers({ origin: settings.origin }),
 		};
+		assert.deepEqual(Object.keys(routes).sort(), ["GET /", "GET /callback", "GET /start", "POST /finish"]);
 		const start = async () =>
 			server.host.root(async (ctx) => {
 				const res = await routes["GET /start"](request as HttpRequest, ctx);
@@ -70,11 +71,12 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		const finish = async (a: { url: string; state: string; proof: string }) =>
 			server.host.root(async (ctx) => {
 				const q = new URL(a.url).searchParams;
+				assert.equal(q.get("redirect_uri"), `${settings.origin}${base}callback`);
 				assert.equal(q.get("code_challenge_method"), "S256");
 				model.challenge = q.get("code_challenge")!;
 				model.nonce = q.get("nonce")!;
 				const response = await routes["POST /finish"](
-					{ ...request, json: async () => ({ query: `?code=abc&state=${a.state}`, slot: "1", proof: a.proof }) },
+					{ ...request, json: async () => ({ query: `?code=abc&state=${a.state}`, proof: a.proof }) },
 					ctx,
 				);
 				assert.ok(response.kind === "json" || response.kind === "error");
@@ -107,7 +109,7 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		model.wrongKey = false;
 		model.claims = { sub: "second" };
 		const linking = await admin.root(
-			async (ctx) => (await ctx.get(Account, {})).begin({ slot: "1", origin: settings.origin }, ctx),
+			async (ctx) => (await ctx.get(Account, {})).begin({ origin: settings.origin }, ctx),
 			context,
 		);
 		const linked = await finish(linking);
@@ -131,10 +133,26 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		}, context);
 		await admin.root(async (ctx) => {
 			const api = await ctx.get(Account, {});
+			await api.save({ ...settings, issuer: "", label: "" }, ctx);
+			await assert.rejects(api.begin({ origin: settings.origin }, ctx));
+			assert.deepEqual((await api.read({ ticket: "" }, ctx)).data.links, [binding]);
 			await api.remove(binding, ctx);
 			assert.deepEqual((await api.read({ ticket: "" }, ctx)).data.links, []);
 		}, context);
 	} finally {
 		await server.close(context);
+	}
+});
+
+import { Stored } from "../server.ts";
+
+test("upgrade retains mappings without choosing between issuers", () => {
+	const origin = "https://pi.example";
+	const google = { label: "Google", issuer: "https://accounts.google.com" };
+	const links = [{ issuer, sub: "abc", person: "person" }];
+	for (const providers of [[], [google], [google, { label: "Pocket ID", issuer }]]) {
+		const migrated = Stored.migrate({ settings: { origin, providers }, links }, 1, context);
+		assert.deepEqual(migrated.settings, { origin, ...(providers.length === 1 ? google : { label: "", issuer: "" }) });
+		assert.deepEqual(migrated.links, links);
 	}
 });

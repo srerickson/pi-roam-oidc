@@ -41,8 +41,8 @@ function Panel({ held }: { held: Handle }) {
 		const result = await action.run(fn);
 		if (result.kind === "done") await refresh("Saved.");
 	}
-	async function link(slot: string) {
-		const r = await action.run((ctx) => api.begin({ slot, origin: location.origin }, ctx));
+	async function link() {
+		const r = await action.run((ctx) => api.begin({ origin: location.origin }, ctx));
 		if (r.kind === "done") {
 			const a = r.value;
 			sessionStorage.setItem(`oidc.${a.state}`, a.proof);
@@ -74,28 +74,29 @@ function Panel({ held }: { held: Handle }) {
 							</section>
 						)}
 						<h2>Invite-only sign-in</h2>
-						{settings.origin && (
+						{settings.issuer && (
 							<p>
 								Sign-in page: <a href={settings.origin + base}>{settings.origin + base}</a>
 							</p>
 						)}
-						{settings.providers.length === 0 && <p>No providers configured.</p>}
-						{settings.providers.map((x) => (
-							<p key={x.slot}>
+						{!settings.issuer ? (
+							<p>No provider configured.</p>
+						) : (
+							<p>
 								<button
 									type="button"
-									disabled={!data.ready.includes(x.slot) || settings.origin !== location.origin}
-									onClick={() => link(x.slot)}
+									disabled={!data.ready || settings.origin !== location.origin}
+									onClick={link}
 								>
-									Link my {x.label} account
+									Link my {settings.label} account
 								</button>{" "}
-								{!data.ready.includes(x.slot)
+								{!data.ready
 									? "Missing client credentials"
 									: settings.origin !== location.origin
 										? "Open this app at the configured Pi origin."
-										: x.issuer}
+										: settings.issuer}
 							</p>
-						))}
+						)}
 						<h2>{data.admin ? "Account mappings" : "My linked accounts"}</h2>
 						{data.data.links.map((b) => (
 							<section key={JSON.stringify(b)}>
@@ -137,25 +138,21 @@ function Panel({ held }: { held: Handle }) {
 	);
 }
 function Mapping({ settings, add }: { settings: Settings; add: (b: Binding) => void }) {
-	if (!settings.providers.length) return null;
+	if (!settings.issuer) return null;
 	return (
 		<form
 			onSubmit={(e) => {
 				e.preventDefault();
 				const f = new FormData(e.currentTarget);
 				add({
-					issuer: String(f.get("issuer")),
+					issuer: settings.issuer,
 					sub: String(f.get("subject")),
 					person: String(f.get("person")) as PersonId,
 				});
 			}}
 		>
 			<h3>Map an invited person</h3>
-			<select name="issuer">
-				{settings.providers.map((p) => (
-					<option key={p.slot}>{p.issuer}</option>
-				))}
-			</select>
+			<p>Issuer: {settings.issuer}</p>
 			<label>
 				Exact OIDC subject (sub), not email
 				<input required name="subject" />
@@ -170,12 +167,13 @@ function Mapping({ settings, add }: { settings: Settings; add: (b: Binding) => v
 }
 function Editor({ initial, save }: { initial: Settings; save: (s: Settings) => void }) {
 	const [origin, setOrigin] = useState(initial.origin || location.origin);
-	const [rows, setRows] = useState(initial.providers);
+
 	return (
 		<form
 			onSubmit={(e) => {
 				e.preventDefault();
-				save({ origin, providers: rows });
+				const data = new FormData(e.currentTarget);
+				save({ origin, label: String(data.get("label")).trim(), issuer: String(data.get("issuer")).trim() });
 			}}
 		>
 			<h2>Provider settings</h2>
@@ -183,63 +181,36 @@ function Editor({ initial, save }: { initial: Settings; save: (s: Settings) => v
 				Pi HTTPS origin (no trailing slash)
 				<input type="url" required value={origin} onChange={(e) => setOrigin(e.target.value)} />
 			</label>
+			<label>
+				Display name
+				<input required name="label" defaultValue={initial.label} maxLength={60} />
+			</label>
+			<label>
+				Issuer URL
+				<input required type="url" name="issuer" defaultValue={initial.issuer} maxLength={512} />
+			</label>
+			<p>Use only a trusted issuer. Its token endpoint receives your client secret.</p>
 			<p>
-				The first configured provider is preferred. Use only trusted issuers: they receive the credentials for their
-				slot.
+				Callback:{" "}
+				<code>
+					{origin}
+					{base}callback
+				</code>
 			</p>
-			{rows.map((row, i) => (
-				<section key={row.slot}>
-					<b>Slot {row.slot}</b>
-					<label>
-						Display name
-						<input
-							required
-							value={row.label}
-							onChange={(e) => setRows(rows.map((x) => (x === row ? { ...row, label: e.target.value } : x)))}
-						/>
-					</label>
-					<label>
-						Issuer URL
-						<input
-							required
-							type="url"
-							value={row.issuer}
-							onChange={(e) => setRows(rows.map((x) => (x === row ? { ...row, issuer: e.target.value } : x)))}
-						/>
-					</label>
-					<p>
-						Callback:{" "}
-						<code>
-							{origin}
-							{base}callback/{row.slot}
-						</code>
-					</p>
-					<p>
-						Server environment: <code>ROAM_OIDC_{row.slot}_CLIENT_ID</code> and{" "}
-						<code>ROAM_OIDC_{row.slot}_CLIENT_SECRET</code>
-					</p>
-					{i > 0 && (
-						<button type="button" onClick={() => setRows([row, ...rows.filter((x) => x !== row)])}>
-							Make primary
-						</button>
-					)}{" "}
-					<button type="button" onClick={() => setRows(rows.filter((x) => x !== row))}>
-						Remove provider
-					</button>
-				</section>
-			))}
-			<button
-				type="button"
-				disabled={rows.length >= 8}
-				onClick={() => {
-					const slot = Array.from({ length: 8 }, (_, i) => String(i + 1)).find(
-						(s) => !rows.some((x) => x.slot === s),
-					);
-					if (slot) setRows([...rows, { slot, label: "", issuer: "" }]);
-				}}
-			>
-				Add provider
-			</button>{" "}
+			<p>
+				Server environment: <code>ROAM_OIDC_CLIENT_ID</code> and <code>ROAM_OIDC_CLIENT_SECRET</code>
+			</p>
+			{initial.issuer && (
+				<button
+					type="button"
+					onClick={() => {
+						if (confirm("Disable OIDC? Mappings and existing sessions will be kept."))
+							save({ origin: initial.origin, label: "", issuer: "" });
+					}}
+				>
+					Disable OIDC
+				</button>
+			)}{" "}
 			<button type="submit">Save configuration</button>
 		</form>
 	);

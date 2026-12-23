@@ -27,23 +27,36 @@ import {
 	validate,
 } from "./protocol.ts";
 
-const Stored = p.document("configuration", {
-	version: 1,
+export const Stored = p.document("configuration", {
+	version: 2,
 	schema: Data,
+	migrate(old, from) {
+		if (from !== 1) throw Error("Unsupported configuration version");
+		const { settings, links } = old as unknown as {
+			settings: { origin: string; providers: { issuer: string; label: string }[] };
+			links: Binding[];
+		};
+		// Never guess which issuer should receive the new client credentials.
+		const previous = settings.providers.length === 1 ? settings.providers[0] : undefined;
+		return {
+			settings: { origin: settings.origin, issuer: previous?.issuer ?? "", label: previous?.label ?? "" },
+			links,
+		};
+	},
 	persist: true,
 	checkpointWhen: () => true,
-	initial: () => ({ settings: { origin: "", providers: [] }, links: [] }),
+	initial: () => ({ settings: { origin: "", issuer: "", label: "" }, links: [] }),
 });
 const Store = p.local("store", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: { data: Data, save: method(Settings), add: method(Binding), remove: method(Binding) },
 });
 const style = `body{margin:0;display:grid;min-height:100dvh;place-items:center;font:1rem/1.55 system-ui,sans-serif}
 main{width:min(23rem,85vw);padding:2rem 0;text-align:center;overflow-wrap:anywhere}
 h1{font-size:1.05rem;letter-spacing:.03em}h2{font-size:1.8rem;letter-spacing:-.04em}
-a{color:inherit}#choices a{display:block;border:1px solid;border-radius:12px;padding:.8rem;font-weight:600;text-decoration:none}
-#choices a:first-child{background:CanvasText;color:Canvas}#choices a:hover{opacity:.8}
+a{color:inherit}#start{display:block;border:1px solid;border-radius:12px;padding:.8rem;font-weight:600;text-decoration:none}
+#start{background:CanvasText;color:Canvas}#start:hover{opacity:.8}
 hr{margin:2rem auto;border:0;border-top:1px solid;opacity:.2}main>p{opacity:.75;font-size:.9rem}`;
 const headers = { "Cache-Control": "no-store", "Referrer-Policy": "same-origin" };
 function denied(): never {
@@ -69,7 +82,7 @@ const failure = `document.getElementById('status').textContent='Sign-in failed o
 const enter = `a=>{sessionStorage.setItem('oidc.'+a.state,a.proof);location.replace(a.url)}`;
 export default defineFacet((host) => {
 	// Share discovery and the library's JWKS cache, but never an authorization attempt.
-	const discovery = new Map<string, { issuer: string; expires: number; config: ReturnType<typeof configure> }>();
+	let discovery: { issuer: string; expires: number; config: ReturnType<typeof configure> } | undefined;
 	const attempts = new Attempts<Attempt>();
 	const pending = new Map<string, { binding: Binding; expires: number }>();
 	host.serve(Store, (_, self) => {
@@ -85,7 +98,7 @@ export default defineFacet((host) => {
 			},
 			add: async (b, ctx) => {
 				await doc.change((d) => {
-					if (!d.settings.providers.some((x) => x.issuer === b.issuer)) denied();
+					if (d.settings.issuer !== b.issuer) denied();
 					bind(d.links, b);
 				}, ctx);
 				return null;
@@ -98,22 +111,21 @@ export default defineFacet((host) => {
 			},
 		};
 	});
-	async function begin(slot: string, origin: string, ctx: Ctx, person?: PersonId) {
+	async function begin(origin: string, ctx: Ctx, person?: PersonId) {
 		const store = await ctx.get(Store, {});
 		const { settings } = await until(store.data, () => true, ctx);
-		const provider = settings.providers.find((x) => x.slot === slot);
-		if (!provider || origin !== settings.origin) return denied();
-		let cached = discovery.get(slot);
-		if (!cached || cached.expires <= Date.now() || cached.issuer !== provider.issuer) {
-			cached = { issuer: provider.issuer, expires: Date.now() + 300000, config: configure(provider) };
-			discovery.set(slot, cached);
+		if (!settings.issuer || origin !== settings.origin) return denied();
+		let cached = discovery;
+		if (!cached || cached.expires <= Date.now() || cached.issuer !== settings.issuer) {
+			cached = { issuer: settings.issuer, expires: Date.now() + 300000, config: configure(settings) };
+			discovery = cached;
 		}
 		const config = await cached.config.catch((error) => {
-			if (discovery.get(slot) === cached) discovery.delete(slot);
+			if (discovery === cached) discovery = undefined;
 			throw error;
 		});
-		const a = await start(config, `${origin}${base}callback/${slot}`);
-		attempts.add({ ...a, config, provider, person });
+		const a = await start(config, `${origin}${base}callback`);
+		attempts.add({ ...a, config, settings, person });
 		return { state: a.state, url: a.url, proof: a.proof };
 	}
 	host.serve(Account, (_, principal, self) => {
@@ -135,7 +147,7 @@ export default defineFacet((host) => {
 					admin: all,
 					person,
 					pending: b ? [b] : [],
-					ready: settings.providers.filter((x) => credentials(x.slot)).map((x) => x.slot),
+					ready: !!credentials(),
 					data: { settings, links: links.filter((x) => all || x.person === person) },
 				};
 			},
@@ -152,9 +164,9 @@ export default defineFacet((host) => {
 				if (b.person !== person && !(await admin(ctx))) denied();
 				return store.remove(b, ctx);
 			},
-			begin: async ({ slot, origin }, ctx) => {
+			begin: async ({ origin }, ctx) => {
 				await allowed(person, ctx);
-				return begin(slot, origin, ctx, person);
+				return begin(origin, ctx, person);
 			},
 			confirm: async ({ ticket }, ctx) => {
 				const b = proposal(ticket) ?? denied();
@@ -167,18 +179,17 @@ export default defineFacet((host) => {
 	const routes: Record<string, SignInRoute> = {
 		"GET /": async (req, ctx) => {
 			const { settings } = await until((await ctx.get(Store, {})).data, () => true, ctx);
-			const choices = settings.origin === req.origin ? settings.providers.filter((x) => credentials(x.slot)) : [];
+			if (settings.origin !== req.origin || !settings.issuer || !credentials())
+				return page(req.nonce, "<p>OpenID Connect is not configured at this address.</p>");
 			return page(
 				req.nonce,
-				choices.length
-					? '<h2>Sign in</h2><div id="choices"></div>'
-					: "<p>OpenID Connect is not configured at this address.</p>",
-				`for(const p of ${js(choices)}){const link=document.createElement('a');link.href='${base}start?slot='+p.slot;link.textContent='Continue with '+p.label;document.getElementById('choices').append(link,document.createElement('p'))}`,
+				`<h2>Sign in</h2><a id="start" href="${base}start">Continue</a>`,
+				`document.getElementById('start').textContent='Continue with '+${js(settings.label)}`,
 			);
 		},
 		"GET /start": async (req, ctx) => {
 			try {
-				const a = await begin(req.query.get("slot") ?? "", req.origin, ctx);
+				const a = await begin(req.origin, ctx);
 				return page(req.nonce, "<p>Opening sign-in…</p>", `(${enter})(${js(a)})`);
 			} catch {
 				return page(req.nonce, "<p>Provider unavailable. Check its configuration.</p>");
@@ -187,21 +198,17 @@ export default defineFacet((host) => {
 		"POST /finish": async (req, ctx): Promise<HttpResponse> => {
 			try {
 				if (req.headers.get("origin") !== req.origin) return denied();
-				const input = (await req.json(16384)) as { query: string; proof: string; slot: string };
+				const input = (await req.json(16384)) as { query: string; proof: string };
 				const q = new URLSearchParams(input.query);
 				if (q.getAll("state").length !== 1 || q.getAll("code").length !== 1) denied();
 				const a = attempts.take(q.get("state") ?? "", input.proof);
-				if (a.redirect !== `${req.origin}${base}callback/${input.slot}`) denied();
+				if (a.redirect !== `${req.origin}${base}callback`) denied();
 				const sub = await finish(a, input.query);
-				const issuer = a.provider.issuer;
+				const issuer = a.settings.issuer;
 				const store = await ctx.get(Store, {});
 				const current = async () => {
 					const { settings, links } = await until(store.data, () => true, ctx);
-					if (
-						settings.origin !== req.origin ||
-						!settings.providers.some((x) => x.slot === a.provider.slot && x.issuer === issuer)
-					)
-						denied();
+					if (settings.origin !== req.origin || settings.issuer !== issuer) denied();
 					return links.find((x) => same({ issuer, sub }, x))?.person;
 				};
 				// Linking never issues a sign-in. A separate authenticated action commits the binding.
@@ -225,7 +232,7 @@ export default defineFacet((host) => {
 						name: row.name,
 						provider: "oidc",
 						subject: JSON.stringify([issuer, sub]),
-						label: a.provider.label,
+						label: a.settings.label,
 						kind: "browser",
 					},
 					ctx,
@@ -242,19 +249,18 @@ export default defineFacet((host) => {
 				return { kind: "error", status: 403, headers };
 			}
 		},
-	};
-	for (let slot = 1; slot <= 8; slot++)
-		routes[`GET /callback/${slot}`] = async (req) =>
+		"GET /callback": async (req) =>
 			page(
 				req.nonce,
 				"",
 				`(async()=>{
  const query=location.search;history.replaceState(null,'',location.pathname);
  const state=new URLSearchParams(query).get('state');if(!/^[A-Za-z0-9_-]{43}$/.test(state))throw Error();const key='oidc.'+state;const proof=sessionStorage.getItem(key);sessionStorage.removeItem(key);if(!proof)throw Error();
- const res=await fetch('${base}finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,proof,slot:'${slot}'})});if(!res.ok)throw Error();
+ const res=await fetch('${base}finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,proof})});if(!res.ok)throw Error();
  const answer=await res.json();if(answer.ticket){sessionStorage.setItem('oidc.confirm',answer.ticket);document.getElementById('status').textContent='Return to Pi and open the OpenID Connect app in this tab to confirm the link within five minutes.';return}
  if(!answer.token)throw Error();localStorage.setItem(${js(SIGN_IN_STORAGE)},answer.token);location.replace('/');})().catch(()=>{${failure}})`,
-			);
+			),
+	};
 	contribute(host, p.id("provider"), (self) => {
 		self.contribute(Http, {
 			csp: { "style-src": [`'sha256-${createHash("sha256").update(style).digest("base64")}'`] },

@@ -13,20 +13,21 @@ test("browser binding, one-time consumption and five minute expiry", () => {
 	attempts.add(a, 0);
 	assert.throws(() => attempts.take(a.state, a.proof, 300000));
 });
-test("only unique HTTPS providers and a canonical origin", () => {
+test("one HTTPS issuer and a canonical origin", () => {
 	const origin = "https://pi.example";
-	const google = { slot: "1", issuer: "https://accounts.google.com", label: "Google" };
-	const pocket = { slot: "2", issuer: "https://id.example", label: "Pocket ID" };
-	validate({ origin, providers: [google, pocket] });
+	const settings = { origin, issuer: "https://accounts.google.com", label: "Google" };
+	validate(settings);
+	validate({ origin, label: "Pocket ID", issuer: "https://id.example" });
+	validate({ origin, label: "", issuer: "" });
 	for (const address of ["http://pi.example", `${origin}/callback`, `${origin}?x`])
-		assert.throws(() => validate({ origin: address, providers: [] }));
+		assert.throws(() => validate({ ...settings, origin: address }));
 	for (const invalid of [
-		{ slot: "2" },
-		{ issuer: pocket.issuer },
+		{ label: " " },
+		{ issuer: "" },
 		{ issuer: "http://example.org" },
 		{ issuer: "https://id.example?bad" },
 	])
-		assert.throws(() => validate({ origin, providers: [{ ...google, ...invalid }, pocket] }));
+		assert.throws(() => validate({ ...settings, ...invalid }));
 });
 test("issuer and subject are both required; an existing binding cannot be overwritten", () => {
 	const b = { issuer: "https://id.example", sub: "first", person: "one" } as Binding;

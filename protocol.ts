@@ -1,45 +1,37 @@
 import { randomBytes } from "node:crypto";
 import * as oidc from "openid-client";
-import type { Binding, Provider, Settings } from "./contract.ts";
+import type { Binding, Settings } from "./contract.ts";
 export const random = () => randomBytes(32).toString("base64url");
-export function validate({ origin, providers }: Settings) {
+export function validate({ origin, issuer, label }: Settings) {
 	const site = new URL(origin);
 	if (site.origin !== origin || site.protocol !== "https:") throw Error("Expected an HTTPS origin");
-	const issuers = new Set<string>();
-	const slots = new Set<string>();
-	for (const p of providers) {
-		const url = new URL(p.issuer);
-		if (
-			url.protocol !== "https:" ||
-			url.username ||
-			url.password ||
-			url.search ||
-			url.hash ||
-			![url.href, url.origin].includes(p.issuer) ||
-			issuers.has(p.issuer) ||
-			slots.has(p.slot) ||
-			!/^[1-8]$/.test(p.slot) ||
-			!p.label.trim()
-		)
-			throw Error("Invalid or duplicate issuer or slot");
-		issuers.add(p.issuer);
-		slots.add(p.slot);
-	}
+	if (!issuer && !label) return;
+	const url = new URL(issuer);
+	if (
+		url.protocol !== "https:" ||
+		url.username ||
+		url.password ||
+		url.search ||
+		url.hash ||
+		![url.href, url.origin].includes(issuer) ||
+		!label.trim()
+	)
+		throw Error("Invalid issuer or display name");
 }
-export function credentials(slot: string) {
-	const id = process.env[`ROAM_OIDC_${slot}_CLIENT_ID`],
-		secret = process.env[`ROAM_OIDC_${slot}_CLIENT_SECRET`];
+export function credentials() {
+	const id = process.env.ROAM_OIDC_CLIENT_ID,
+		secret = process.env.ROAM_OIDC_CLIENT_SECRET;
 	return id && secret ? { id, secret } : null;
 }
-export async function configure(provider: Provider) {
-	const keys = credentials(provider.slot);
+export async function configure(settings: Settings) {
+	const keys = credentials();
 	if (!keys) throw Error("No credentials");
-	const config = await oidc.discovery(new URL(provider.issuer), keys.id, keys.secret, undefined, {
+	const config = await oidc.discovery(new URL(settings.issuer), keys.id, keys.secret, undefined, {
 		timeout: 10,
 		execute: [oidc.enableNonRepudiationChecks],
 	});
 	const meta = config.serverMetadata();
-	if (meta.issuer !== provider.issuer) throw Error("Issuer mismatch");
+	if (meta.issuer !== settings.issuer) throw Error("Issuer mismatch");
 	for (const url of [meta.authorization_endpoint, meta.token_endpoint, meta.jwks_uri])
 		if (!url || new URL(url).protocol !== "https:") throw Error("Invalid endpoint");
 	if (
@@ -70,7 +62,7 @@ export async function start(config: oidc.Configuration, redirect: string) {
 	return { state, proof, verifier, nonce, redirect, url: url.href };
 }
 export type Attempt = Awaited<ReturnType<typeof start>> & {
-	provider: Provider;
+	settings: Settings;
 	person?: Binding["person"];
 	config: oidc.Configuration;
 };
@@ -84,7 +76,7 @@ export async function finish(a: Attempt, query: string) {
 		idTokenExpected: true,
 	});
 	const claims = result.claims();
-	if (!claims || claims.iss !== a.provider.issuer || !claims.sub || claims.sub.length > 255)
+	if (!claims || claims.iss !== a.settings.issuer || !claims.sub || claims.sub.length > 255)
 		throw Error("Invalid identity");
 	return claims.sub;
 }
