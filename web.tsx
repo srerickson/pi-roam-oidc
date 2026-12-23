@@ -54,10 +54,16 @@ function Panel({ held }: { held: Handle }) {
 	const api = held.plain;
 	const [data, set] = useState<Snapshot>();
 	const [note, say] = useState("");
-	const ticket = sessionStorage.getItem("oidc.confirm") ?? "";
+	const [ticket, setTicket] = useState("");
+	const [expired, setExpired] = useState(false);
+
 	async function refresh(msg = "") {
-		const r = await action.run((ctx) => api.read({ ticket }, ctx));
+		const current = sessionStorage.getItem("oidc.confirm") ?? "";
+		const r = await action.run((ctx) => api.read({ ticket: current }, ctx));
 		if (r.kind === "done") {
+			setTicket(current);
+			setExpired(!!current && !r.value.pending.length);
+			if (current && !r.value.pending.length) sessionStorage.removeItem("oidc.confirm");
 			set(r.value);
 			say(msg);
 		}
@@ -75,10 +81,20 @@ function Panel({ held }: { held: Handle }) {
 		const result = await action.run(fn);
 		if (result.kind === "done") await refresh("Saved.");
 	}
+	async function confirmLink() {
+		const result = await action.run((ctx) => api.confirm({ ticket }, ctx));
+		if (result.kind === "done") {
+			sessionStorage.removeItem("oidc.confirm");
+			await refresh("Account linked. Test sign-in in a private window before signing out here.");
+		} else {
+			say("Couldn’t confirm the link. Refresh to check its status, or start linking again.");
+		}
+	}
 	async function link() {
 		const r = await action.run((ctx) => api.begin({ origin: location.origin }, ctx));
 		if (r.kind === "done") {
 			const a = r.value;
+			sessionStorage.removeItem("oidc.confirm");
 			sessionStorage.setItem(`oidc.${a.state}`, a.proof);
 			location.assign(a.url);
 		}
@@ -94,31 +110,62 @@ function Panel({ held }: { held: Handle }) {
 	const pending = data.pending[0];
 	const busy = action.pending;
 	const here = settings.origin === location.origin;
+	const mine = links.some((b) => b.person === data.person && b.issuer === settings.issuer);
+	const label = settings.label || "OpenID Connect";
 	return (
 		<Stack align="stretch" gap="small">
 			{pending && (
 				<>
 					<RowHeading>Confirm this account</RowHeading>
+					<RowNote>
+						Check the issuer and subject below. Confirm within five minutes of returning from your provider.
+					</RowNote>
 					<RowList>
 						<ValueRow label={pending.issuer} description={pending.sub} />
-						<ActionRow
-							label="Link to my Pi account"
-							disabled={busy}
-							onChoose={() => write((ctx) => api.confirm({ ticket }, ctx))}
-						/>
+						<ActionRow label="Link to my Pi account" disabled={busy} onChoose={confirmLink} />
 					</RowList>
 				</>
 			)}
+			{expired && (
+				<RowNote>The confirmation expired or is no longer available. Start linking again in this tab.</RowNote>
+			)}
 			<RowList>
 				<ValueRow label="Sign-in provider" value={settings.label || "Not configured"} />
+				{mine && <ValueRow label="Your Pi account" value="Linked" />}
+				<ActionRow
+					label={
+						pending
+							? "Restart account linking"
+							: mine
+								? `Link another ${label} account`
+								: `Link my ${label} account`
+					}
+					disabled={busy || !data.ready || !here}
+					onChoose={link}
+				/>
+				{data.ready && !here && <ActionRow label={`Open Pi at ${settings.origin}`} href={`${settings.origin}/`} />}
 				{data.ready && (
 					<ValueRow label="Sign-in page" description={settings.origin + base} href={settings.origin + base} />
 				)}
-				{data.ready && here && (
-					<ActionRow label={`Link my ${settings.label} account`} disabled={busy} onChoose={link} />
-				)}
 			</RowList>
-			{data.ready && !here && <RowNote>Open this app at {settings.origin} to link your account.</RowNote>}
+			{data.ready && !here && (
+				<RowNote>
+					You’re at {location.origin}. To link, open Pi at {settings.origin}, sign in as the same person and reopen
+					OpenID Connect. The address and port must match the saved Pi origin.
+				</RowNote>
+			)}
+			{data.ready && here && !pending && (
+				<RowNote>
+					After signing in with {label}, return to Pi and reopen OpenID Connect in this same tab to confirm within
+					five minutes.
+				</RowNote>
+			)}
+			<ErrorLine text={action.error} />
+			{note && (
+				<RowNote>
+					<output>{note}</output>
+				</RowNote>
+			)}
 			{!data.ready && (
 				<RowNote>
 					{data.admin
@@ -134,12 +181,6 @@ function Panel({ held }: { held: Handle }) {
 					clientId={data.clientId}
 					save={(s) => write((ctx) => api.save(s, ctx)).finally(() => s.secret.fill(0))}
 				/>
-			)}
-			<ErrorLine text={action.error} />
-			{note && (
-				<RowNote>
-					<output>{note}</output>
-				</RowNote>
 			)}
 			<RowHeading>{data.admin ? "Account mappings" : "My linked accounts"}</RowHeading>
 			<RowList>
