@@ -1,4 +1,16 @@
-import { arr, bool, bytes, method, obj, opt, PersonId, Server, type Static, str } from "@earendil-works/pi-roam/v1";
+import {
+	arr,
+	bool,
+	bytes,
+	method,
+	obj,
+	opt,
+	PersonId,
+	Server,
+	type Static,
+	str,
+	whileFollowed,
+} from "@earendil-works/pi-roam/v1";
 import { messages } from "./messages.ts";
 import { oidcAuthPlugin as p } from "./plugin.ts";
 export { messages };
@@ -52,4 +64,12 @@ export const Account = p.remote("account", {
 		remove: method(Binding),
 		begin: method(obj({ origin: str() }), obj({ url: str(), state: str(), proof: str() })),
 	},
+});
+
+// Share never needs the owner’s mapping list or client metadata.
+export const InviteProvider = p.remote("invite-provider", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	state: { provider: whileFollowed(obj({ label: str(), origin: str() })) },
 });

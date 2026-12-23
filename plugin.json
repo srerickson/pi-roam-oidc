@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "roam.oidc",
-	"version": "0.5.0-test.1",
+	"version": "0.5.0-test.2",
 	"title": "OpenID Connect",
 	"description": "Invite-only OpenID Connect sign-in"
 }

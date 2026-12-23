@@ -3,12 +3,12 @@ import { copyFile, cp, mkdtemp, readdir, rm } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
-import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT as context, until, Workspace, withTicks } from "@earendil-works/pi-roam/v1";
 import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
 import { type HttpRequest, OneThing } from "@earendil-works/pi-roam/v1/server";
 import { SignInProviders, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { owner, Place, person, TEST_PLACES, testServer, thingsStore } from "@earendil-works/pi-roam/v1/testing";
-import { Account, base, personalUrl } from "../contract.ts";
+import { Account, base, InviteProvider, personalUrl } from "../contract.ts";
 import { invitationUrl } from "../invitations.ts";
 import { fixture, issuer } from "./provider.ts";
 
@@ -194,10 +194,18 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 			context,
 		);
 		const invite = () => store.createInvite({ workspace: team, role: "viewer", by }, context);
-		const { link } = await invite();
-		const nativeUrl = `${settings.origin}/_pi-roam/invite/#${link}`;
+		const nativeUrl = await admin.root(async (ctx) => {
+			const provider = await until((await ctx.get(InviteProvider, {})).provider, () => true, ctx);
+			assert.deepEqual(provider, { label: settings.label, origin: settings.origin });
+			const share = withTicks(await ctx.get(Workspace, { workspace: team }), "share");
+			assert.ok(share);
+			return (await share.invite({ role: "viewer", uses: 1, expires: 168 * 3600000, note: "Test from Share" }, ctx))
+				.url;
+		}, context);
+		const link = new URL(nativeUrl, settings.origin).hash.slice(1);
+		assert.ok(link);
 		assert.equal(invitationUrl(settings.origin, nativeUrl), `${settings.origin}${base}join#${link}`);
-		assert.equal(invitationUrl("https://other.example", nativeUrl), undefined);
+		assert.equal(invitationUrl("https://other.example", new URL(nativeUrl, settings.origin).href), undefined);
 		await server.host.root(async (ctx) => {
 			for (const key of ["GET /join", "GET /callback"]) {
 				const response = await routes[key](request, ctx);
@@ -241,6 +249,10 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		const invited = await verify(issued.token);
 		assert.equal(invited?.kind, "person");
 		assert.notEqual(invited.person, primary.person);
+		const viewer = await server.client(invited, context);
+		await viewer.root(async (ctx) => {
+			assert.equal(withTicks(await ctx.get(Workspace, { workspace: team }), "share"), undefined);
+		}, context);
 		const returning = await finish(await start());
 		assert.equal(returning.kind, "json");
 		const returningUser = await verify((returning.value as { token: string }).token);
@@ -284,6 +296,10 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 			await assert.rejects(api.begin({ origin: settings.origin }, ctx));
 			const disabled = await api.read({ ticket: "" }, ctx);
 			assert.equal(disabled.ready, false);
+			assert.deepEqual(await until((await ctx.get(InviteProvider, {})).provider, () => true, ctx), {
+				origin: "",
+				label: "",
+			});
 			assert.equal(disabled.clientId, "");
 			assert.deepEqual((await api.read({ ticket: "" }, ctx)).data.links, [binding]);
 			await api.remove(binding, ctx);

@@ -1,3 +1,8 @@
+## [0.5.0-test.2]
+
+- Create provider invitations directly in Share using the caller’s native workspace permissions. Preserve item targets, roles, expiry, use limits and notes.
+- Remove the manual paste-and-convert step from provider settings. No changes to recipient sign-in or existing links.
+
 ## [0.5.0-test.1]
 
 - Wrap a native Pi invitation in an optional OIDC sign-in and confirmation flow. Preserve Pi roles, revocation, limitations and workspace destination.

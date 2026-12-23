@@ -16,7 +16,18 @@ import {
 import { Http, type HttpResponse, OneThing, People, RolePersons, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SignInProviders, type SignInRoute, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
-import { Account, Binding, base, ClientId, Connection, messages, personalUrl, Save, Settings } from "./contract.ts";
+import {
+	Account,
+	Binding,
+	base,
+	ClientId,
+	Connection,
+	InviteProvider,
+	messages,
+	personalUrl,
+	Save,
+	Settings,
+} from "./contract.ts";
 import { validLink } from "./invitations.ts";
 import { oidcAuthPlugin as p } from "./plugin.ts";
 import { type Attempt, Attempts, bind, configure, finish, random, same, start, validate } from "./protocol.ts";
@@ -186,6 +197,14 @@ export default defineFacet((host) => {
 		attempts.add({ ...a, config, settings, token, person, link });
 		return { state: a.state, url: a.url, proof: a.proof };
 	}
+	host.serve(InviteProvider, (_, principal, self) => {
+		if (principal.kind !== "person") return denied();
+		return {
+			provider: self.derive([self.get(Store, {}).data], ([{ token, settings }]) =>
+				token ? { label: settings.label, origin: settings.origin } : { label: "", origin: "" },
+			),
+		};
+	});
 	host.serve(Account, (_, principal, self) => {
 		if (principal.kind !== "person") return denied();
 		const person = principal.person;
