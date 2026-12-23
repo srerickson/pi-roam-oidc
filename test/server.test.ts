@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { copyFile, cp, mkdtemp, readdir, rm } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/pi-roam/v1";
-import type { HttpRequest } from "@earendil-works/pi-roam/v1/server";
+import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
+import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
+import { type HttpRequest, OneThing } from "@earendil-works/pi-roam/v1/server";
 import { SignInProviders, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { owner, person, testServer } from "@earendil-works/pi-roam/v1/testing";
 import { Account, base } from "../contract.ts";
@@ -19,28 +20,45 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		await cp(new URL(`node_modules/${pkg}`, root), `${folder}/node_modules/${pkg}`, { recursive: true });
 	const { model, mock } = fixture();
 	t.mock.method(globalThis, "fetch", mock);
-	process.env.ROAM_OIDC_CLIENT_ID = "testing";
-	process.env.ROAM_OIDC_CLIENT_SECRET = "fixture";
-	const server = await testServer({ plugins: [folder] }, context);
+	const credentials = { clientId: "testing", secret: new TextEncoder().encode("fixture") };
+	let server = await testServer({ plugins: [folder] }, context);
 	try {
 		const url = `http://127.0.0.1:${server.port}${base}`;
 		const response = await fetch(url);
 		assert.equal(response.status, 200, JSON.stringify(server.errors));
 		assert.match(await response.text(), /not configured/);
+		// Test servers can accept requests before the built-in vault seed is published.
+		await server.host.root(async (ctx) => {
+			const vault = await ctx.get(OneThing, { kind: FileVaultKind.name });
+			await until(vault.thing, (id) => !!id, ctx);
+		}, context);
 		const primary = await owner(server, context);
 		const guest = await person(server, { name: "No roles" }, context);
-		const admin = await server.client(primary, context);
-		const other = await server.client(guest, context);
+		let admin = await server.client(primary, context);
 		const settings = { origin: "https://pi.example", label: "Google", issuer };
 		const binding = { person: primary.person, issuer, sub: "example" };
 		await admin.root(async (ctx) => {
 			const api = await ctx.get(Account, {});
 			assert.equal((await api.read({ ticket: "" }, ctx)).admin, true);
-			await api.save(settings, ctx);
+			const keep = { settings, clientId: "testing", secret: new Uint8Array() };
+			await assert.rejects(api.save(keep, ctx));
+			await api.save({ settings, ...credentials }, ctx);
+			const snapshot = await api.read({ ticket: "" }, ctx);
+			assert.equal(snapshot.clientId, "testing");
+			assert.equal(snapshot.ready, true);
+			assert.equal("secret" in snapshot, false);
+			assert.equal("token" in snapshot.data, false);
+			await api.save(keep, ctx);
+			await assert.rejects(api.save({ ...keep, clientId: "other" }, ctx));
+			await assert.rejects(api.save({ ...keep, settings: { ...settings, issuer: "https://other.example" } }, ctx));
 			await api.map(binding, ctx);
 			assert.deepEqual((await api.read({ ticket: "" }, ctx)).data.links, [binding]);
 			await assert.rejects(api.map({ ...binding, person: guest.person, sub: "new" }, ctx));
 		}, context);
+		// No client credentials are supplied to the restarted server.
+		server = await server.restart(context);
+		admin = await server.client(primary, context);
+		const other = await server.client(guest, context);
 		const providers = await server.host.registry(SignInProviders, context);
 		const routes = providers.value.get("oidc")!.routes;
 		const request: HttpRequest = {
@@ -126,15 +144,31 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 			const api = await ctx.get(Account, {});
 			const view = await api.read({ ticket: "" }, ctx);
 			assert.equal(view.admin, false);
+			assert.equal(view.clientId, "");
 			assert.deepEqual(view.data.links, []);
-			await assert.rejects(api.save(settings, ctx));
+			await assert.rejects(api.save({ settings, ...credentials }, ctx));
 			await assert.rejects(api.remove(binding, ctx));
 			await assert.rejects(api.confirm({ ticket: "missing" }, ctx));
 		}, context);
+		const stale = await start();
 		await admin.root(async (ctx) => {
 			const api = await ctx.get(Account, {});
-			await api.save({ ...settings, issuer: "", label: "" }, ctx);
+			await api.save({ settings, clientId: "testing", secret: new TextEncoder().encode("updated") }, ctx);
+		}, context);
+		model.claims = {};
+		model.expected = "updated";
+		assert.equal((await finish(stale)).status, 403);
+		assert.equal((await finish(await start())).kind, "json");
+		await admin.root(async (ctx) => {
+			const api = await ctx.get(Account, {});
+			await api.save(
+				{ settings: { ...settings, issuer: "", label: "" }, clientId: "", secret: new Uint8Array() },
+				ctx,
+			);
 			await assert.rejects(api.begin({ origin: settings.origin }, ctx));
+			const disabled = await api.read({ ticket: "" }, ctx);
+			assert.equal(disabled.ready, false);
+			assert.equal(disabled.clientId, "");
 			assert.deepEqual((await api.read({ ticket: "" }, ctx)).data.links, [binding]);
 			await api.remove(binding, ctx);
 			assert.deepEqual((await api.read({ ticket: "" }, ctx)).data.links, []);
@@ -154,5 +188,16 @@ test("upgrade retains mappings without choosing between issuers", () => {
 		const migrated = Stored.migrate({ settings: { origin, providers }, links }, 1, context);
 		assert.deepEqual(migrated.settings, { origin, ...(providers.length === 1 ? google : { label: "", issuer: "" }) });
 		assert.deepEqual(migrated.links, links);
+		assert.equal(migrated.token, "");
 	}
+});
+
+test("upgrade from environment-based configuration requires vault setup", () => {
+	const settings = { origin: "https://pi.example", issuer, label: "Test" };
+	assert.deepEqual(Stored.migrate({ settings, links: [] }, 2, context), {
+		settings,
+		links: [],
+		clientId: "",
+		token: "",
+	});
 });

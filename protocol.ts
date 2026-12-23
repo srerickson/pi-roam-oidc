@@ -18,31 +18,16 @@ export function validate({ origin, issuer, label }: Settings) {
 	)
 		throw Error("Invalid issuer or display name");
 }
-export function credentials() {
-	const id = process.env.ROAM_OIDC_CLIENT_ID,
-		secret = process.env.ROAM_OIDC_CLIENT_SECRET;
-	return id && secret ? { id, secret } : null;
-}
-export async function configure(settings: Settings) {
-	const keys = credentials();
-	if (!keys) throw Error("No credentials");
-	const config = await oidc.discovery(new URL(settings.issuer), keys.id, keys.secret, undefined, {
-		timeout: 10,
-		execute: [oidc.enableNonRepudiationChecks],
-	});
+// Discovery and authorization requests use only public client metadata.
+export async function configure(settings: Settings, clientId: string) {
+	const config = await oidc.discovery(new URL(settings.issuer), clientId, undefined, oidc.None(), { timeout: 10 });
 	const meta = config.serverMetadata();
 	if (meta.issuer !== settings.issuer) throw Error("Issuer mismatch");
 	for (const url of [meta.authorization_endpoint, meta.token_endpoint, meta.jwks_uri])
 		if (!url || new URL(url).protocol !== "https:") throw Error("Invalid endpoint");
-	if (
-		!meta.token_endpoint_auth_methods_supported ||
-		meta.token_endpoint_auth_methods_supported.includes("client_secret_basic")
-	) {
-		const basic = new oidc.Configuration(meta, keys.id, keys.secret, oidc.ClientSecretBasic(keys.secret));
-		oidc.enableNonRepudiationChecks(basic);
-		basic.timeout = 10;
-		return basic;
-	}
+	const methods = meta.token_endpoint_auth_methods_supported;
+	if (methods && !methods.includes("client_secret_basic") && !methods.includes("client_secret_post"))
+		throw Error("Unsupported client authentication");
 	return config;
 }
 export async function start(config: oidc.Configuration, redirect: string) {
@@ -63,13 +48,25 @@ export async function start(config: oidc.Configuration, redirect: string) {
 }
 export type Attempt = Awaited<ReturnType<typeof start>> & {
 	settings: Settings;
+	token: string;
 	person?: Binding["person"];
 	config: oidc.Configuration;
 };
-export async function finish(a: Attempt, query: string) {
+export async function finish(a: Attempt, query: string, value: Uint8Array) {
+	const meta = a.config.serverMetadata();
+	const methods = meta.token_endpoint_auth_methods_supported;
+	const auth = !methods || methods.includes("client_secret_basic") ? oidc.ClientSecretBasic : oidc.ClientSecretPost;
+	const config = new oidc.Configuration(
+		meta,
+		a.config.clientMetadata().client_id,
+		undefined,
+		auth(new TextDecoder().decode(value)),
+	);
+	config.timeout = 10;
+	oidc.enableNonRepudiationChecks(config);
 	const callback = new URL(a.redirect);
 	callback.search = query;
-	const result = await oidc.authorizationCodeGrant(a.config, callback, {
+	const result = await oidc.authorizationCodeGrant(config, callback, {
 		pkceCodeVerifier: a.verifier,
 		expectedState: a.state,
 		expectedNonce: a.nonce,

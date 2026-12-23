@@ -1,10 +1,25 @@
 import { defineFacet, type PersonId, Translations } from "@earendil-works/pi-roam/v1";
-import { appView, ErrorLine, type Held, PublicIcon, useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
+import {
+	appView,
+	ErrorLine,
+	type Held,
+	PublicIcon,
+	thingPage,
+	useAction,
+	useHeld,
+} from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useRef, useState } from "react";
-import { Account, App, type Binding, base, messages, type Settings } from "./contract.ts";
+import { Account, App, type Binding, base, Connection, messages, type Save, type Settings } from "./contract.ts";
 import styles from "./screen.module.css";
 export default defineFacet((_, self) => {
 	self.contribute(Translations, messages.translations);
+	thingPage(self, Connection, {
+		title: messages.message("title"),
+		icon: PublicIcon,
+		views: [],
+		configuration: true,
+		settings: { component: Screen },
+	});
 	appView(self, { id: App, title: messages.message("title"), icon: PublicIcon, component: Screen });
 });
 const empty = [] as const;
@@ -122,9 +137,10 @@ function Panel({ held }: { held: Handle }) {
 							<>
 								<Mapping settings={settings} add={(b) => write((ctx) => api.map(b, ctx))} />
 								<Editor
-									key={JSON.stringify(settings)}
+									key={JSON.stringify([settings, data.clientId])}
+									clientId={data.clientId}
 									initial={settings}
-									save={(s) => write((ctx) => api.save(s, ctx))}
+									save={(s) => write((ctx) => api.save(s, ctx)).finally(() => s.secret.fill(0))}
 								/>
 							</>
 						)}
@@ -165,15 +181,25 @@ function Mapping({ settings, add }: { settings: Settings; add: (b: Binding) => v
 		</form>
 	);
 }
-function Editor({ initial, save }: { initial: Settings; save: (s: Settings) => void }) {
+function Editor({ initial, clientId, save }: { initial: Settings; clientId: string; save: (s: Save) => void }) {
+	const [issuer, setIssuer] = useState(initial.issuer);
+	const [id, setId] = useState(clientId);
+	const replace = !clientId || id.trim() !== clientId || issuer.trim() !== initial.issuer;
 	const [origin, setOrigin] = useState(initial.origin || location.origin);
 
 	return (
 		<form
 			onSubmit={(e) => {
 				e.preventDefault();
-				const data = new FormData(e.currentTarget);
-				save({ origin, label: String(data.get("label")).trim(), issuer: String(data.get("issuer")).trim() });
+				const label = e.currentTarget.elements.namedItem("label") as HTMLInputElement;
+				const input = e.currentTarget.elements.namedItem("secret") as HTMLInputElement;
+				const secret = new TextEncoder().encode(input.value);
+				input.value = "";
+				save({
+					settings: { origin, label: label.value.trim(), issuer: issuer.trim() },
+					clientId: id.trim(),
+					secret,
+				});
 			}}
 		>
 			<h2>Provider settings</h2>
@@ -187,7 +213,7 @@ function Editor({ initial, save }: { initial: Settings; save: (s: Settings) => v
 			</label>
 			<label>
 				Issuer URL
-				<input required type="url" name="issuer" defaultValue={initial.issuer} maxLength={512} />
+				<input required type="url" value={issuer} onChange={(e) => setIssuer(e.target.value)} maxLength={512} />
 			</label>
 			<p>Use only a trusted issuer. Its token endpoint receives your client secret.</p>
 			<p>
@@ -197,15 +223,35 @@ function Editor({ initial, save }: { initial: Settings; save: (s: Settings) => v
 					{base}callback
 				</code>
 			</p>
+			<label>
+				Client ID
+				<input required value={id} onChange={(e) => setId(e.target.value)} maxLength={1024} autoComplete="off" />
+			</label>
+			<label>
+				Client secret
+				<input
+					key={JSON.stringify([issuer, id])}
+					required={replace}
+					type="password"
+					name="secret"
+					autoComplete="new-password"
+				/>
+			</label>
 			<p>
-				Server environment: <code>ROAM_OIDC_CLIENT_ID</code> and <code>ROAM_OIDC_CLIENT_SECRET</code>
+				{replace
+					? "Enter a secret for this issuer and client. Pi stores it in the vault."
+					: "Secret saved in Pi’s vault. Leave blank to keep it, or enter a replacement."}
 			</p>
 			{initial.issuer && (
 				<button
 					type="button"
 					onClick={() => {
-						if (confirm("Disable OIDC? Mappings and existing sessions will be kept."))
-							save({ origin: initial.origin, label: "", issuer: "" });
+						if (confirm("Disable OIDC and delete the saved secret? Mappings and existing sessions will be kept."))
+							save({
+								settings: { origin: initial.origin, label: "", issuer: "" },
+								clientId: "",
+								secret: new Uint8Array(),
+							});
 					}}
 				>
 					Disable OIDC

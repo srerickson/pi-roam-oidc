@@ -4,7 +4,13 @@ export const issuer = "https://id.example";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const encode = (x: unknown) => Buffer.from(JSON.stringify(x)).toString("base64url");
 export function fixture() {
-	const model = { challenge: "", nonce: "", claims: {} as Record<string, unknown>, wrongKey: false };
+	const model = {
+		challenge: "",
+		nonce: "",
+		claims: {} as Record<string, unknown>,
+		wrongKey: false,
+		expected: "fixture",
+	};
 	const original = globalThis.fetch;
 	const mock: typeof fetch = async (input, init) => {
 		const url = String(input);
@@ -21,6 +27,10 @@ export function fixture() {
 		if (url === `${issuer}/keys`)
 			return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "test", alg: "RS256" }] });
 		assert.equal(url, `${issuer}/token`);
+		assert.equal(
+			new Headers(init?.headers).get("authorization"),
+			`Basic ${Buffer.from(`testing:${model.expected}`).toString("base64")}`,
+		);
 		const form = new URLSearchParams(String(init?.body));
 		assert.equal(
 			createHash("sha256")

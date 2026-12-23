@@ -1,36 +1,37 @@
 import { createHash } from "node:crypto";
 import {
+	arr,
 	type Ctx,
 	contribute,
 	defineFacet,
 	forbidden,
 	method,
+	obj,
 	type PersonId,
 	PI_WORKSPACE,
 	SIGN_IN_STORAGE,
+	str,
 	until,
 } from "@earendil-works/pi-roam/v1";
-import { Http, type HttpResponse, People, RolePersons } from "@earendil-works/pi-roam/v1/server";
+import { Http, type HttpResponse, OneThing, People, RolePersons, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SignInProviders, type SignInRoute, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
-import { Account, Binding, base, Data, messages, Settings } from "./contract.ts";
+import { Account, Binding, base, ClientId, Connection, messages, Save, Settings } from "./contract.ts";
 import { oidcAuthPlugin as p } from "./plugin.ts";
-import {
-	type Attempt,
-	Attempts,
-	bind,
-	configure,
-	credentials,
-	finish,
-	random,
-	same,
-	start,
-	validate,
-} from "./protocol.ts";
+import { type Attempt, Attempts, bind, configure, finish, random, same, start, validate } from "./protocol.ts";
 
+const PrivateData = obj({ settings: Settings, links: arr(Binding), clientId: ClientId, token: str({ max: 200 }) });
+async function connection(ctx: Ctx) {
+	const one = await ctx.get(OneThing, { kind: Connection.name });
+	const id = await until(one.thing, (id) => id !== "", ctx);
+	return id || denied();
+}
 export const Stored = p.document("configuration", {
-	version: 2,
-	schema: Data,
+	version: 3,
+	schema: PrivateData,
 	migrate(old, from) {
+		if (from === 2)
+			return { ...(old as unknown as { settings: Settings; links: Binding[] }), clientId: "", token: "" };
 		if (from !== 1) throw Error("Unsupported configuration version");
 		const { settings, links } = old as unknown as {
 			settings: { origin: string; providers: { issuer: string; label: string }[] };
@@ -39,18 +40,20 @@ export const Stored = p.document("configuration", {
 		// Never guess which issuer should receive the new client credentials.
 		const previous = settings.providers.length === 1 ? settings.providers[0] : undefined;
 		return {
+			clientId: "",
+			token: "",
 			settings: { origin: settings.origin, issuer: previous?.issuer ?? "", label: previous?.label ?? "" },
 			links,
 		};
 	},
 	persist: true,
 	checkpointWhen: () => true,
-	initial: () => ({ settings: { origin: "", issuer: "", label: "" }, links: [] }),
+	initial: () => ({ clientId: "", token: "", settings: { origin: "", issuer: "", label: "" }, links: [] }),
 });
 const Store = p.local("store", {
-	version: 2,
+	version: 3,
 	params: {},
-	members: { data: Data, save: method(Settings), add: method(Binding), remove: method(Binding) },
+	members: { data: PrivateData, save: method(Save), add: method(Binding), remove: method(Binding) },
 });
 const style = `body{margin:0;display:grid;min-height:100dvh;place-items:center;font:1rem/1.55 system-ui,sans-serif}
 main{width:min(23rem,85vw);padding:2rem 0;text-align:center;overflow-wrap:anywhere}
@@ -81,20 +84,48 @@ const js = (value: unknown) => JSON.stringify(value).replaceAll("<", "\\u003c");
 const failure = `document.getElementById('status').textContent='Sign-in failed or access denied. Ask the Pi owner for an invite or account mapping.'`;
 const enter = `a=>{sessionStorage.setItem('oidc.'+a.state,a.proof);location.replace(a.url)}`;
 export default defineFacet((host) => {
-	// Share discovery and the library's JWKS cache, but never an authorization attempt.
-	let discovery: { issuer: string; expires: number; config: ReturnType<typeof configure> } | undefined;
+	thingServer(host, Connection, { implement: () => ({}) });
+	// Only public metadata is shared across attempts.
+	let discovery: { token: string; expires: number; config: ReturnType<typeof configure> } | undefined;
 	const attempts = new Attempts<Attempt>();
-	const pending = new Map<string, { binding: Binding; expires: number }>();
+	const pending = new Map<string, { binding: Binding; token: string; expires: number }>();
 	host.serve(Store, (_, self) => {
 		const doc = self.document(Stored);
+		let saving = false;
 		return {
 			data: doc,
-			save: async (settings, ctx) => {
-				validate(settings);
-				await doc.change((d) => {
-					d.settings = structuredClone(settings);
-				}, ctx);
-				return null;
+			save: async ({ settings, clientId, secret }, ctx) => {
+				if (saving) denied();
+				saving = true;
+				try {
+					validate(settings);
+					const before = await until(doc, () => true, ctx);
+					const active = !!settings.issuer;
+					if (active ? !clientId.trim() || clientId !== clientId.trim() : !!clientId || !!secret.length) denied();
+					if (
+						active &&
+						!secret.length &&
+						(!before.token || before.settings.issuer !== settings.issuer || before.clientId !== clientId)
+					)
+						denied();
+					const thing = await connection(ctx);
+					const secrets = await ctx.get(Secrets, {});
+					// Write a fresh vault item before publishing the new issuer/client/token together.
+					const previous = before.token;
+					const token = secret.length ? await secrets.put({ thing, value: secret }, ctx) : active ? previous : "";
+					await doc.change((d) => {
+						if (d.token !== previous) denied();
+						d.settings = structuredClone(settings);
+						d.clientId = clientId;
+						d.token = token;
+					}, ctx);
+					// Also retire any unreferenced item left by an interrupted save.
+					await secrets.keepOnly({ thing, tokens: token ? [token] : [] }, ctx);
+					return null;
+				} finally {
+					saving = false;
+					secret.fill(0);
+				}
 			},
 			add: async (b, ctx) => {
 				await doc.change((d) => {
@@ -113,11 +144,11 @@ export default defineFacet((host) => {
 	});
 	async function begin(origin: string, ctx: Ctx, person?: PersonId) {
 		const store = await ctx.get(Store, {});
-		const { settings } = await until(store.data, () => true, ctx);
-		if (!settings.issuer || origin !== settings.origin) return denied();
+		const { settings, clientId, token } = await until(store.data, () => true, ctx);
+		if (!token || !settings.issuer || origin !== settings.origin) return denied();
 		let cached = discovery;
-		if (!cached || cached.expires <= Date.now() || cached.issuer !== settings.issuer) {
-			cached = { issuer: settings.issuer, expires: Date.now() + 300000, config: configure(settings) };
+		if (!cached || cached.expires <= Date.now() || cached.token !== token) {
+			cached = { token, expires: Date.now() + 300000, config: configure(settings, clientId) };
 			discovery = cached;
 		}
 		const config = await cached.config.catch((error) => {
@@ -125,7 +156,7 @@ export default defineFacet((host) => {
 			throw error;
 		});
 		const a = await start(config, `${origin}${base}callback`);
-		attempts.add({ ...a, config, settings, person });
+		attempts.add({ ...a, config, settings, token, person });
 		return { state: a.state, url: a.url, proof: a.proof };
 	}
 	host.serve(Account, (_, principal, self) => {
@@ -134,26 +165,33 @@ export default defineFacet((host) => {
 		const store = self.get(Store, {});
 		const people = self.get(People, {});
 		const admin = async (ctx: Ctx) => (await people.owner({}, ctx)).person === person;
-		const proposal = (ticket: string) => {
+		const proposal = (ticket: string, token: string) => {
 			const row = pending.get(ticket);
-			return row && row.expires > Date.now() && row.binding.person === person ? row.binding : undefined;
+			return row && row.token === token && row.expires > Date.now() && row.binding.person === person
+				? row.binding
+				: undefined;
 		};
 		return {
 			read: async ({ ticket }, ctx) => {
 				const all = await admin(ctx);
-				const { settings, links } = await until(store.data, () => true, ctx);
-				const b = proposal(ticket);
+				const { settings, links, token, clientId } = await until(store.data, () => true, ctx);
+				const b = proposal(ticket, token);
 				return {
 					admin: all,
 					person,
 					pending: b ? [b] : [],
-					ready: !!credentials(),
+					ready: !!token,
+					clientId: all ? clientId : "",
 					data: { settings, links: links.filter((x) => all || x.person === person) },
 				};
 			},
-			save: async (settings, ctx) => {
-				if (!(await admin(ctx))) denied();
-				return store.save(settings, ctx);
+			save: async (input, ctx) => {
+				try {
+					if (!(await admin(ctx))) denied();
+					return await store.save(input, ctx);
+				} finally {
+					input.secret.fill(0);
+				}
 			},
 			map: async (b, ctx) => {
 				if (!(await admin(ctx))) denied();
@@ -169,7 +207,7 @@ export default defineFacet((host) => {
 				return begin(origin, ctx, person);
 			},
 			confirm: async ({ ticket }, ctx) => {
-				const b = proposal(ticket) ?? denied();
+				const b = proposal(ticket, (await until(store.data, () => true, ctx)).token) ?? denied();
 				pending.delete(ticket);
 				await allowed(person, ctx);
 				return store.add(b, ctx);
@@ -178,8 +216,8 @@ export default defineFacet((host) => {
 	});
 	const routes: Record<string, SignInRoute> = {
 		"GET /": async (req, ctx) => {
-			const { settings } = await until((await ctx.get(Store, {})).data, () => true, ctx);
-			if (settings.origin !== req.origin || !settings.issuer || !credentials())
+			const { settings, token } = await until((await ctx.get(Store, {})).data, () => true, ctx);
+			if (settings.origin !== req.origin || !settings.issuer || !token)
 				return page(req.nonce, "<p>OpenID Connect is not configured at this address.</p>");
 			return page(
 				req.nonce,
@@ -203,23 +241,35 @@ export default defineFacet((host) => {
 				if (q.getAll("state").length !== 1 || q.getAll("code").length !== 1) denied();
 				const a = attempts.take(q.get("state") ?? "", input.proof);
 				if (a.redirect !== `${req.origin}${base}callback`) denied();
-				const sub = await finish(a, input.query);
+
 				const issuer = a.settings.issuer;
 				const store = await ctx.get(Store, {});
 				const current = async () => {
-					const { settings, links } = await until(store.data, () => true, ctx);
-					if (settings.origin !== req.origin || settings.issuer !== issuer) denied();
-					return links.find((x) => same({ issuer, sub }, x))?.person;
+					const { settings, links, token } = await until(store.data, () => true, ctx);
+					if (token !== a.token || settings.origin !== req.origin || settings.issuer !== issuer) denied();
+					return links;
 				};
+				await current();
+				const sub = await withSecret(
+					await ctx.get(Secrets, {}),
+					{ thing: await connection(ctx), token: a.token },
+					(value) => finish(a, input.query, value),
+					ctx,
+				);
+				const mapping = async () => (await current()).find((x) => same({ issuer, sub }, x))?.person;
 				// Linking never issues a sign-in. A separate authenticated action commits the binding.
-				const mapped = await current();
+				const mapped = await mapping();
 				if (a.person) {
 					if (mapped) denied();
 					await allowed(a.person, ctx);
 					for (const [k, v] of pending) if (v.expires <= Date.now()) pending.delete(k);
 					if (pending.size >= 512) denied();
 					const ticket = random();
-					pending.set(ticket, { binding: { issuer, sub, person: a.person }, expires: Date.now() + 300000 });
+					pending.set(ticket, {
+						token: a.token,
+						binding: { issuer, sub, person: a.person },
+						expires: Date.now() + 300000,
+					});
 					return { kind: "json", headers, value: { ticket } };
 				}
 				// Only a pre-existing binding can reach issuance. Recheck after issuance for concurrent removals.
@@ -239,7 +289,7 @@ export default defineFacet((host) => {
 				);
 				try {
 					await allowed(person, ctx);
-					if ((await current()) !== person) denied();
+					if ((await mapping()) !== person) denied();
 				} catch {
 					await signIns.revoke({ person, signIn: issued.signIn }, ctx);
 					denied();
