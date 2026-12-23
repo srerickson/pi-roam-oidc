@@ -1,56 +1,10 @@
 .view {
-	overflow: auto;
 	height: 100%;
-	width: 100%;
-	padding: 24px;
-	box-sizing: border-box;
+	overflow: auto;
+}
+.content {
+	max-inline-size: 640px;
+	margin-inline: auto;
+	padding: 16px 16px 40px;
 	overflow-wrap: anywhere;
-}
-.view main {
-	max-width: 660px;
-	margin: auto;
-	padding-bottom: 40px;
-}
-.view fieldset {
-	border: 0;
-	margin: 0;
-	padding: 0;
-	min-width: 0;
-}
-.view section,
-.view form {
-	padding: 16px;
-	border: 1px solid currentColor;
-	border-radius: 12px;
-	margin-block: 16px;
-}
-.view input,
-.view button {
-	font: inherit;
-	border-radius: 7px;
-	padding: 8px 12px;
-	border: 1px solid currentColor;
-	color: inherit;
-	background: transparent;
-}
-.view input {
-	display: block;
-	width: 100%;
-	box-sizing: border-box;
-	margin: 6px 0 14px;
-}
-.view button {
-	cursor: pointer;
-	margin-block: 4px;
-}
-.view button:hover {
-	background: color-mix(in srgb, currentColor 10%, transparent);
-}
-.view button:disabled {
-	opacity: 0.55;
-	cursor: default;
-}
-.view a {
-	color: inherit;
-	text-decoration: underline;
 }

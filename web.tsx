@@ -1,12 +1,19 @@
+import { CopyButton, Stack } from "@earendil-works/elanor-react";
 import { defineFacet, type PersonId, Translations } from "@earendil-works/pi-roam/v1";
 import {
+	ActionRow,
 	appView,
 	ErrorLine,
 	type Held,
+	InputRow,
 	PublicIcon,
+	RowHeading,
+	RowList,
+	RowNote,
 	thingPage,
 	useAction,
 	useHeld,
+	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useRef, useState } from "react";
 import { Account, App, type Binding, base, Connection, messages, type Save, type Settings } from "./contract.ts";
@@ -20,13 +27,25 @@ export default defineFacet((_, self) => {
 		configuration: true,
 		settings: { component: Screen },
 	});
-	appView(self, { id: App, title: messages.message("title"), icon: PublicIcon, component: Screen });
+	appView(self, { id: App, title: messages.message("title"), icon: PublicIcon, component: AppScreen });
 });
 const empty = [] as const;
+function AppScreen() {
+	return (
+		<div className={styles.view}>
+			<div className={styles.content}>
+				<RowList>
+					<ValueRow Icon={PublicIcon} label="OpenID Connect" description="Invite-only sign-in" />
+				</RowList>
+				<Screen />
+			</div>
+		</div>
+	);
+}
 function Screen() {
 	const hold = useHeld(Account, {}, empty);
 	if (hold.kind === "ready") return <Panel held={hold.held} />;
-	return <p>{hold.kind === "loading" ? "Loading…" : "OpenID Connect unavailable."}</p>;
+	return <RowNote>{hold.kind === "loading" ? "Loading…" : "OpenID Connect unavailable."}</RowNote>;
 }
 type Handle = Held<typeof Account, typeof empty>;
 type Snapshot = Awaited<ReturnType<Handle["plain"]["read"]>>;
@@ -64,200 +83,250 @@ function Panel({ held }: { held: Handle }) {
 			location.assign(a.url);
 		}
 	}
-	const settings = data?.data.settings;
-	const pending = data?.pending[0];
-	return (
-		<div className={styles.view}>
-			<main>
-				<h1>OpenID Connect</h1>
+	if (!data)
+		return (
+			<>
 				<ErrorLine text={action.error} />
-				<output>{note}</output>
-				{data && settings && (
-					<fieldset disabled={action.pending}>
-						<p>
-							Your Pi person ID: <code>{data.person}</code>
-						</p>
-						{pending && (
-							<section>
-								<h2>Confirm this account</h2>
-								<p>
-									{pending.issuer} · {pending.sub}
-								</p>
-								<button type="button" onClick={() => write((ctx) => api.confirm({ ticket }, ctx))}>
-									Link to my Pi account
-								</button>
-							</section>
-						)}
-						<h2>Invite-only sign-in</h2>
-						{settings.issuer && (
-							<p>
-								Sign-in page: <a href={settings.origin + base}>{settings.origin + base}</a>
-							</p>
-						)}
-						{!settings.issuer ? (
-							<p>No provider configured.</p>
-						) : (
-							<p>
-								<button
-									type="button"
-									disabled={!data.ready || settings.origin !== location.origin}
-									onClick={link}
-								>
-									Link my {settings.label} account
-								</button>{" "}
-								{!data.ready
-									? "Missing client credentials"
-									: settings.origin !== location.origin
-										? "Open this app at the configured Pi origin."
-										: settings.issuer}
-							</p>
-						)}
-						<h2>{data.admin ? "Account mappings" : "My linked accounts"}</h2>
-						{data.data.links.map((b) => (
-							<section key={JSON.stringify(b)}>
-								<b>{b.issuer}</b>
-								<p>
-									Subject: {b.sub}
-									<br />
-									Pi: {b.person}
-								</p>
-								<button
-									type="button"
-									onClick={() => {
-										if (confirm("Remove this mapping? Existing sessions stay active."))
-											void write((ctx) => api.remove(b, ctx));
-									}}
-								>
-									Unlink
-								</button>
-							</section>
-						))}
-						<p>Unlinking prevents future logins. Use Pi’s End sign-ins to revoke existing sessions.</p>
-						{data.admin && (
-							<>
-								<Mapping settings={settings} add={(b) => write((ctx) => api.map(b, ctx))} />
-								<Editor
-									key={JSON.stringify([settings, data.clientId])}
-									clientId={data.clientId}
-									initial={settings}
-									save={(s) => write((ctx) => api.save(s, ctx)).finally(() => s.secret.fill(0))}
-								/>
-							</>
-						)}
-					</fieldset>
+				{!action.error && <RowNote>Loading…</RowNote>}
+			</>
+		);
+	const { settings, links } = data.data;
+	const pending = data.pending[0];
+	const busy = action.pending;
+	const here = settings.origin === location.origin;
+	return (
+		<Stack align="stretch" gap="small">
+			{pending && (
+				<>
+					<RowHeading>Confirm this account</RowHeading>
+					<RowList>
+						<ValueRow label={pending.issuer} description={pending.sub} />
+						<ActionRow
+							label="Link to my Pi account"
+							disabled={busy}
+							onChoose={() => write((ctx) => api.confirm({ ticket }, ctx))}
+						/>
+					</RowList>
+				</>
+			)}
+			<RowList>
+				<ValueRow label="Sign-in provider" value={settings.label || "Not configured"} />
+				{data.ready && (
+					<ValueRow label="Sign-in page" description={settings.origin + base} href={settings.origin + base} />
 				)}
-				<button type="button" onClick={() => refresh()}>
-					Refresh
-				</button>
-			</main>
-		</div>
-	);
-}
-function Mapping({ settings, add }: { settings: Settings; add: (b: Binding) => void }) {
-	if (!settings.issuer) return null;
-	return (
-		<form
-			onSubmit={(e) => {
-				e.preventDefault();
-				const f = new FormData(e.currentTarget);
-				add({
-					issuer: settings.issuer,
-					sub: String(f.get("subject")),
-					person: String(f.get("person")) as PersonId,
-				});
-			}}
-		>
-			<h3>Map an invited person</h3>
-			<p>Issuer: {settings.issuer}</p>
-			<label>
-				Exact OIDC subject (sub), not email
-				<input required name="subject" />
-			</label>
-			<label>
-				Existing Pi person ID
-				<input required name="person" />
-			</label>
-			<button type="submit">Save mapping</button>
-		</form>
-	);
-}
-function Editor({ initial, clientId, save }: { initial: Settings; clientId: string; save: (s: Save) => void }) {
-	const [issuer, setIssuer] = useState(initial.issuer);
-	const [id, setId] = useState(clientId);
-	const replace = !clientId || id.trim() !== clientId || issuer.trim() !== initial.issuer;
-	const [origin, setOrigin] = useState(initial.origin || location.origin);
-
-	return (
-		<form
-			onSubmit={(e) => {
-				e.preventDefault();
-				const label = e.currentTarget.elements.namedItem("label") as HTMLInputElement;
-				const input = e.currentTarget.elements.namedItem("secret") as HTMLInputElement;
-				const secret = new TextEncoder().encode(input.value);
-				input.value = "";
-				save({
-					settings: { origin, label: label.value.trim(), issuer: issuer.trim() },
-					clientId: id.trim(),
-					secret,
-				});
-			}}
-		>
-			<h2>Provider settings</h2>
-			<label>
-				Pi HTTPS origin (no trailing slash)
-				<input type="url" required value={origin} onChange={(e) => setOrigin(e.target.value)} />
-			</label>
-			<label>
-				Display name
-				<input required name="label" defaultValue={initial.label} maxLength={60} />
-			</label>
-			<label>
-				Issuer URL
-				<input required type="url" value={issuer} onChange={(e) => setIssuer(e.target.value)} maxLength={512} />
-			</label>
-			<p>Use only a trusted issuer. Its token endpoint receives your client secret.</p>
-			<p>
-				Callback:{" "}
-				<code>
-					{origin}
-					{base}callback
-				</code>
-			</p>
-			<label>
-				Client ID
-				<input required value={id} onChange={(e) => setId(e.target.value)} maxLength={1024} autoComplete="off" />
-			</label>
-			<label>
-				Client secret
-				<input
-					key={JSON.stringify([issuer, id])}
-					required={replace}
-					type="password"
-					name="secret"
-					autoComplete="new-password"
+				{data.ready && here && (
+					<ActionRow label={`Link my ${settings.label} account`} disabled={busy} onChoose={link} />
+				)}
+			</RowList>
+			{data.ready && !here && <RowNote>Open this app at {settings.origin} to link your account.</RowNote>}
+			{!data.ready && (
+				<RowNote>
+					{data.admin
+						? "Save your provider credentials to enable invite-only sign-in."
+						: "The owner hasn’t finished setting up sign-in."}
+				</RowNote>
+			)}
+			{data.admin && (
+				<Editor
+					key={JSON.stringify([settings, data.clientId])}
+					busy={busy}
+					initial={settings}
+					clientId={data.clientId}
+					save={(s) => write((ctx) => api.save(s, ctx)).finally(() => s.secret.fill(0))}
 				/>
-			</label>
-			<p>
-				{replace
-					? "Enter a secret for this issuer and client. Pi stores it in the vault."
-					: "Secret saved in Pi’s vault. Leave blank to keep it, or enter a replacement."}
-			</p>
-			{initial.issuer && (
-				<button
-					type="button"
-					onClick={() => {
-						if (confirm("Disable OIDC and delete the saved secret? Mappings and existing sessions will be kept."))
-							save({
-								settings: { origin: initial.origin, label: "", issuer: "" },
-								clientId: "",
-								secret: new Uint8Array(),
-							});
+			)}
+			<ErrorLine text={action.error} />
+			{note && (
+				<RowNote>
+					<output>{note}</output>
+				</RowNote>
+			)}
+			<RowHeading>{data.admin ? "Account mappings" : "My linked accounts"}</RowHeading>
+			<RowList>
+				<CopyRow label="Your Pi person ID" value={data.person} />
+			</RowList>
+			{links.map((b) => (
+				<RowList key={JSON.stringify(b)}>
+					<ValueRow label={b.issuer} description={`Subject: ${b.sub}`} />
+					{data.admin && <ValueRow label="Pi person ID" description={b.person} />}
+					<ActionRow
+						danger
+						label="Unlink account"
+						disabled={busy}
+						onChoose={() => {
+							if (confirm("Remove this mapping? Existing sessions stay active."))
+								void write((ctx) => api.remove(b, ctx));
+						}}
+					/>
+				</RowList>
+			))}
+			{links.length > 0 && (
+				<RowNote>Unlinking prevents future logins. Use Pi’s End sign-ins to revoke existing sessions.</RowNote>
+			)}
+			{data.admin && data.ready && (
+				<Mapping
+					key={settings.issuer}
+					settings={settings}
+					busy={busy}
+					add={(b) => write((ctx) => api.map(b, ctx))}
+				/>
+			)}
+			<RowList>
+				<ActionRow label="Refresh" disabled={busy} onChoose={() => refresh()} />
+			</RowList>
+		</Stack>
+	);
+}
+function CopyRow({ label, value }: { label: string; value: string }) {
+	return (
+		<ValueRow
+			label={label}
+			description={value}
+			control={<CopyButton aria-label={`Copy ${label}`} copiedLabel="Copied" value={value} />}
+		/>
+	);
+}
+function Mapping({ settings, busy, add }: { settings: Settings; busy: boolean; add: (b: Binding) => void }) {
+	const [sub, setSub] = useState("");
+	const [person, setPerson] = useState("");
+	return (
+		<>
+			<RowHeading>Map an invited person</RowHeading>
+			<RowList>
+				<InputRow label="Subject (sub)" value={sub} onChange={setSub} />
+				<InputRow label="Pi person ID" value={person} onChange={setPerson} />
+				<ActionRow
+					label="Save mapping"
+					disabled={busy || !sub || sub.length > 255 || !person.trim()}
+					onChoose={() => add({ issuer: settings.issuer, sub, person: person.trim() as PersonId })}
+				/>
+			</RowList>
+			<RowNote>Use the exact subject from {settings.issuer}, not an email address.</RowNote>
+		</>
+	);
+}
+function parseUrl(value: string) {
+	try {
+		return new URL(value);
+	} catch {
+		return undefined;
+	}
+}
+function Editor({
+	initial,
+	clientId,
+	busy,
+	save,
+}: {
+	initial: Settings;
+	clientId: string;
+	busy: boolean;
+	save: (s: Save) => void;
+}) {
+	const [site, setSite] = useState(initial.origin || location.origin);
+	const [name, setName] = useState(initial.label);
+	const [url, setUrl] = useState(initial.issuer);
+	const [id, setId] = useState(clientId);
+	const [password, setPassword] = useState("");
+	const issuer = url.trim(),
+		origin = site.trim(),
+		label = name.trim();
+	const replace = !clientId || id.trim() !== clientId || issuer !== initial.issuer;
+	const validOrigin =
+		parseUrl(origin)?.protocol === "https:" && parseUrl(origin)?.origin === origin && origin.length <= 300;
+	const provider = parseUrl(issuer);
+	const validIssuer =
+		provider?.protocol === "https:" &&
+		!provider.username &&
+		!provider.password &&
+		!provider.search &&
+		!provider.hash &&
+		[provider.href, provider.origin].includes(issuer) &&
+		issuer.length <= 512;
+	const valid =
+		validOrigin &&
+		validIssuer &&
+		label &&
+		label.length <= 60 &&
+		id.trim() &&
+		id.trim().length <= 1024 &&
+		(!replace || password);
+	function submit() {
+		if (!valid || busy) return;
+		const secret = new TextEncoder().encode(password);
+		setPassword("");
+		save({ settings: { origin, issuer, label }, clientId: id.trim(), secret });
+	}
+	return (
+		<>
+			<RowHeading>Provider settings</RowHeading>
+			<RowList>
+				<InputRow label="Display name" placeholder="Pocket ID" value={name} onChange={setName} />
+				<InputRow
+					label="Issuer URL"
+					placeholder="https://id.example.org"
+					value={url}
+					onChange={(value) => {
+						setUrl(value);
+						setPassword("");
 					}}
-				>
-					Disable OIDC
-				</button>
-			)}{" "}
-			<button type="submit">Save configuration</button>
-		</form>
+				/>
+				<InputRow label="Pi HTTPS origin" value={site} onChange={setSite} />
+				{validOrigin && <CopyRow label="Callback URL" value={`${origin}${base}callback`} />}
+			</RowList>
+			<RowNote>
+				{!validOrigin
+					? "Enter the Pi HTTPS origin without a trailing slash."
+					: issuer && !validIssuer
+						? "Enter the exact HTTPS issuer URL."
+						: "Register this callback URL with your provider. Only use a trusted issuer: its token endpoint receives the client secret."}
+			</RowNote>
+			<RowHeading>Client credentials</RowHeading>
+			<RowList>
+				<InputRow
+					label="Client ID"
+					value={id}
+					onChange={(value) => {
+						setId(value);
+						setPassword("");
+					}}
+				/>
+				<InputRow
+					label="Client secret"
+					secret
+					value={password}
+					placeholder={replace ? "Required" : "Saved in Vault"}
+					onChange={setPassword}
+					onSubmit={submit}
+				/>
+				<ActionRow label="Save configuration" disabled={busy || !valid} onChoose={submit} />
+				{initial.issuer && (
+					<ActionRow
+						danger
+						label="Disable OIDC"
+						disabled={busy}
+						onChoose={() => {
+							if (
+								confirm(
+									"Disable OIDC and delete the saved secret? Mappings and existing sessions will be kept.",
+								)
+							) {
+								setPassword("");
+								save({
+									settings: { origin: initial.origin, label: "", issuer: "" },
+									clientId: "",
+									secret: new Uint8Array(),
+								});
+							}
+						}}
+					/>
+				)}
+			</RowList>
+			<RowNote>
+				{replace
+					? "Enter a secret for this issuer and client. Pi encrypts it in the vault."
+					: "Leave the secret blank to keep it, or enter a replacement."}
+			</RowNote>
+		</>
 	);
 }
