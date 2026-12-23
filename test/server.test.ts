@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { copyFile, cp, mkdtemp, readdir, rm } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
 import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
 import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
 import { type HttpRequest, OneThing } from "@earendil-works/pi-roam/v1/server";
 import { SignInProviders, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
-import { owner, person, testServer } from "@earendil-works/pi-roam/v1/testing";
+import { owner, Place, person, TEST_PLACES, testServer, thingsStore } from "@earendil-works/pi-roam/v1/testing";
 import { Account, base, personalUrl } from "../contract.ts";
+import { invitationUrl } from "../invitations.ts";
 import { fixture, issuer } from "./provider.ts";
 
 test("Pi routes, owner configuration, invite-only mapping and isolation", async (t) => {
@@ -21,7 +23,7 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 	const { model, mock } = fixture();
 	t.mock.method(globalThis, "fetch", mock);
 	const credentials = { clientId: "testing", secret: new TextEncoder().encode("fixture") };
-	let server = await testServer({ plugins: [folder] }, context);
+	let server = await testServer({ plugins: [folder, TEST_PLACES] }, context);
 	try {
 		const url = `http://127.0.0.1:${server.port}${base}`;
 		const response = await fetch(url);
@@ -77,7 +79,15 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 			query: new URLSearchParams(),
 			headers: new Headers({ origin: settings.origin }),
 		};
-		assert.deepEqual(Object.keys(routes).sort(), ["GET /", "GET /callback", "GET /start", "POST /finish"]);
+		assert.deepEqual(Object.keys(routes).sort(), [
+			"GET /",
+			"GET /callback",
+			"GET /join",
+			"GET /start",
+			"POST /accept",
+			"POST /finish",
+			"POST /join",
+		]);
 		const start = async () =>
 			server.host.root(async (ctx) => {
 				const res = await routes["GET /start"](request as HttpRequest, ctx);
@@ -177,6 +187,85 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 			await assert.rejects(api.remove(binding, ctx));
 			await assert.rejects(api.confirm({ ticket: "missing" }, ctx));
 		}, context);
+		const store = await thingsStore(server.host, context);
+		const by = { kind: "person", person: primary.person } as const;
+		const team = await store.makeWorkspace(
+			{ kind: Place.name, workspace: store.pi, name: "Invite team", input: {}, by },
+			context,
+		);
+		const invite = () => store.createInvite({ workspace: team, role: "viewer", by }, context);
+		const { link } = await invite();
+		const nativeUrl = `${settings.origin}/_pi-roam/invite/#${link}`;
+		assert.equal(invitationUrl(settings.origin, nativeUrl), `${settings.origin}${base}join#${link}`);
+		assert.equal(invitationUrl("https://other.example", nativeUrl), undefined);
+		await server.host.root(async (ctx) => {
+			for (const key of ["GET /join", "GET /callback"]) {
+				const response = await routes[key](request, ctx);
+				assert.equal(response.kind, "html");
+				const script = response.body.match(/<script[^>]*>([\s\S]+)<\/script>/)?.[1];
+				assert.ok(script);
+				new Script(script);
+			}
+		}, context);
+		const post = (key: string, body: Record<string, string>, origin = settings.origin) =>
+			server.host.root(async (ctx) => {
+				const response = await routes[key](
+					{ ...request, headers: new Headers({ origin }), json: async () => body },
+					ctx,
+				);
+				assert.ok(response.kind === "json" || response.kind === "error");
+				return response;
+			}, context);
+		const join = async (link: string) => {
+			const response = await post("POST /join", { link });
+			assert.equal(response.kind, "json");
+			return finish(response.value as { url: string; proof: string; state: string });
+		};
+		const accept = (ticket: string) => post("POST /accept", { ticket, name: "Invited person" });
+		assert.equal((await post("POST /join", { link }, "https://other.example")).status, 403);
+		model.claims = {};
+		assert.equal((await join(link)).status, 403); // No owner binding through an invite.
+		model.claims = { sub: "invited" };
+		const proposal = await join(link);
+		assert.equal(proposal.kind, "json");
+		const pendingJoin = proposal.value as { join: string; known: boolean };
+		assert.equal(pendingJoin.known, false);
+		assert.equal((await finish(await start())).status, 403); // No membership before confirmation.
+		const joined = await accept(pendingJoin.join);
+		assert.equal(joined.kind, "json");
+		const issued = joined.value as { token: string; open: string };
+		assert.ok(issued.open.endsWith(team));
+		assert.equal((await accept(pendingJoin.join)).status, 403);
+		const verify = (token: string) =>
+			server.host.root(async (ctx) => (await ctx.get(SignIns, {})).verify(token, ctx), context);
+		const invited = await verify(issued.token);
+		assert.equal(invited?.kind, "person");
+		assert.notEqual(invited.person, primary.person);
+		const returning = await finish(await start());
+		assert.equal(returning.kind, "json");
+		const returningUser = await verify((returning.value as { token: string }).token);
+		assert.equal(returningUser?.kind, "person");
+		assert.equal(returningUser.person, invited.person);
+		const next = await join((await invite()).link);
+		assert.equal(next.kind, "json");
+		const known = next.value as { join: string; known: boolean };
+		assert.equal(known.known, true);
+		const accepted = await accept(known.join);
+		assert.equal(accepted.kind, "json");
+		const acceptedUser = await verify((accepted.value as { token: string }).token);
+		assert.equal(acceptedUser?.kind, "person");
+		assert.equal(acceptedUser.person, invited.person);
+		model.claims = { sub: "other-invitee" };
+		const reused = await join(link);
+		assert.equal(reused.kind, "json");
+		assert.equal((await accept((reused.value as { join: string }).join)).status, 403);
+		assert.equal((await finish(await start())).status, 403);
+		await admin.root(async (ctx) => {
+			const api = await ctx.get(Account, {});
+			await api.remove({ issuer, person: invited.person, sub: "invited" }, ctx);
+		}, context);
+		model.claims = { sub: "invited" };
+		assert.equal((await finish(await start())).status, 403);
 		const stale = await start();
 		await admin.root(async (ctx) => {
 			const api = await ctx.get(Account, {});

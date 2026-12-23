@@ -17,6 +17,7 @@ import { Http, type HttpResponse, OneThing, People, RolePersons, thingServer } f
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SignInProviders, type SignInRoute, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { Account, Binding, base, ClientId, Connection, messages, personalUrl, Save, Settings } from "./contract.ts";
+import { validLink } from "./invitations.ts";
 import { oidcAuthPlugin as p } from "./plugin.ts";
 import { type Attempt, Attempts, bind, configure, finish, random, same, start, validate } from "./protocol.ts";
 
@@ -60,7 +61,7 @@ const Store = p.local("store", {
 const style = `body{margin:0;display:grid;min-height:100dvh;place-items:center;font:1rem/1.55 system-ui,sans-serif}
 main{width:min(23rem,85vw);padding:2rem 0;text-align:center;overflow-wrap:anywhere}
 h1{font-size:1.05rem;letter-spacing:.03em}h2{font-size:1.8rem;letter-spacing:-.04em}
-a{color:inherit}#start{display:block;border:1px solid;border-radius:12px;padding:.8rem;font-weight:600;text-decoration:none}
+a{color:inherit}#start[hidden]{display:none}button,input{font:inherit;box-sizing:border-box;width:100%;padding:.65rem}button{cursor:pointer}#start{display:block;border:1px solid;border-radius:12px;padding:.8rem;font-weight:600;text-decoration:none}
 #start{background:CanvasText;color:Canvas}#start:hover{opacity:.8}
 hr{margin:2rem auto;border:0;border-top:1px solid;opacity:.2}main>p{opacity:.75;font-size:.9rem}`;
 const headers = { "Cache-Control": "no-store", "Referrer-Policy": "same-origin" };
@@ -89,7 +90,31 @@ export default defineFacet((host) => {
 	thingServer(host, Connection, { implement: () => ({}) });
 	// Only public metadata is shared across attempts.
 	let discovery: { token: string; expires: number; config: ReturnType<typeof configure> } | undefined;
-	const attempts = new Attempts<Attempt>();
+	const attempts = new Attempts<Attempt & { link?: string }>();
+	const joins = new Map<
+		string,
+		{
+			origin: string;
+			token: string;
+			expires: number;
+			issuer: string;
+			sub: string;
+			display?: string;
+			person?: PersonId;
+			link: string;
+		}
+	>();
+	// Serialize mapping/config changes against the invitation commit, not the provider round trip.
+	let changing = false;
+	async function exclusive<T>(write: () => Promise<T>) {
+		if (changing) denied();
+		changing = true;
+		try {
+			return await write();
+		} finally {
+			changing = false;
+		}
+	}
 	const pending = new Map<string, { binding: Binding; token: string; expires: number }>();
 	host.serve(Store, (_, self) => {
 		const doc = self.document(Stored);
@@ -144,7 +169,7 @@ export default defineFacet((host) => {
 			},
 		};
 	});
-	async function begin(origin: string, ctx: Ctx, person?: PersonId) {
+	async function begin(origin: string, ctx: Ctx, person?: PersonId, link?: string) {
 		const store = await ctx.get(Store, {});
 		const { settings, clientId, token } = await until(store.data, () => true, ctx);
 		if (!token || !settings.issuer || origin !== settings.origin) return denied();
@@ -158,7 +183,7 @@ export default defineFacet((host) => {
 			throw error;
 		});
 		const a = await start(config, `${origin}${base}callback`);
-		attempts.add({ ...a, config, settings, token, person });
+		attempts.add({ ...a, config, settings, token, person, link });
 		return { state: a.state, url: a.url, proof: a.proof };
 	}
 	host.serve(Account, (_, principal, self) => {
@@ -204,7 +229,7 @@ export default defineFacet((host) => {
 			save: async (input, ctx) => {
 				try {
 					if (!(await admin(ctx))) denied();
-					return await store.save(input, ctx);
+					return await exclusive(() => store.save(input, ctx));
 				} finally {
 					input.secret.fill(0);
 				}
@@ -212,11 +237,11 @@ export default defineFacet((host) => {
 			map: async (b, ctx) => {
 				if (!(await admin(ctx))) denied();
 				await allowed(b.person, ctx);
-				return store.add({ issuer: b.issuer, sub: b.sub, person: b.person }, ctx);
+				return exclusive(() => store.add({ issuer: b.issuer, sub: b.sub, person: b.person }, ctx));
 			},
 			remove: async (b, ctx) => {
 				if (b.person !== person && !(await admin(ctx))) denied();
-				return store.remove(b, ctx);
+				return exclusive(() => store.remove(b, ctx));
 			},
 			begin: async ({ origin }, ctx) => {
 				await allowed(person, ctx);
@@ -230,7 +255,7 @@ export default defineFacet((host) => {
 				const b = proposal(ticket, (await until(store.data, () => true, ctx)).token) ?? denied();
 				pending.delete(ticket);
 				await allowed(person, ctx);
-				return store.add(b, ctx);
+				return exclusive(() => store.add(b, ctx));
 			},
 		};
 	});
@@ -244,6 +269,107 @@ export default defineFacet((host) => {
 				`<h2>Sign in</h2><a id="start" href="${base}start">Continue</a>`,
 				`document.getElementById('start').textContent='Continue with '+${js(settings.label)}`,
 			);
+		},
+		"GET /join": async (req, ctx) => {
+			const { settings, token } = await until((await ctx.get(Store, {})).data, () => true, ctx);
+			if (!token || settings.origin !== req.origin)
+				return page(req.nonce, "<p>Invitations are not available at this address.</p>");
+			return page(
+				req.nonce,
+				`<h2>You’re invited</h2><p>Sign in to review and accept your Pi invitation.</p><button id="start" hidden>Continue</button>`,
+				`
+ const link=location.hash.slice(1);history.replaceState(null,'',location.pathname);
+ const button=document.getElementById('start'), note=document.getElementById('status');
+ if(localStorage.getItem(${js(SIGN_IN_STORAGE)}))note.textContent='This browser already has a Pi sign-in. Open the original invitation in a private window to keep that session separate.';
+ else if(!link)note.textContent='Open the full invitation link.';
+ else{button.hidden=false;button.textContent='Continue with '+${js(settings.label)};
+ button.onclick=async()=>{button.disabled=true;try{
+ const r=await fetch('${base}join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({link})});
+ if(!r.ok)throw Error();(${enter})(await r.json());
+ }catch{note.textContent='Could not start. Reopen your invitation or ask for a new link.';}};}`,
+			);
+		},
+		"POST /join": async (req, ctx) => {
+			try {
+				if (req.headers.get("origin") !== req.origin) denied();
+				const { link } = (await req.json(2048)) as { link: unknown };
+				if (!validLink(link)) return denied();
+				return { kind: "json", headers, value: await begin(req.origin, ctx, undefined, link) };
+			} catch {
+				return { kind: "error", status: 403, headers };
+			}
+		},
+		"POST /accept": async (req, ctx) => {
+			try {
+				if (req.headers.get("origin") !== req.origin) denied();
+				const { ticket, name } = (await req.json(4096)) as { ticket: string; name: string };
+				const row = joins.get(ticket) ?? denied();
+				joins.delete(ticket);
+				if (
+					row.expires <= Date.now() ||
+					row.origin !== req.origin ||
+					typeof name !== "string" ||
+					name.length > 200 ||
+					(!row.person && !name.trim())
+				)
+					denied();
+				return await exclusive(async (): Promise<HttpResponse> => {
+					const store = await ctx.get(Store, {});
+					const { settings, links, token } = await until(store.data, () => true, ctx);
+					const { issuer, sub, display, link } = row;
+					const known = links.find((x) => same(row, x))?.person;
+					if (
+						!token ||
+						row.token !== token ||
+						issuer !== settings.issuer ||
+						settings.origin !== req.origin ||
+						known !== row.person
+					)
+						denied();
+					const people = await ctx.get(People, {});
+					const owner = (await people.owner({}, ctx)).person;
+					if (known === owner) denied();
+					const joined = await people.redeemInvite(
+						known ? { link, person: known } : { link, name: name.trim() },
+						ctx,
+					);
+					if (joined.kind !== "made" && joined.kind !== "joined") return denied();
+					const person = joined.kind === "made" ? joined.person : (known ?? denied());
+					if (person === owner || (joined.kind === "made" && (known || links.some((b) => b.person === person))))
+						denied();
+					const member = await allowed(person, ctx);
+					const sessions = await ctx.get(SignIns, {});
+					const issued = await sessions.issue(
+						{
+							person,
+							name: member.name,
+							provider: "oidc",
+							subject: JSON.stringify([issuer, sub]),
+							kind: "browser",
+							label: settings.label,
+						},
+						ctx,
+					);
+					try {
+						// Never publish a persistent binding for a losing one-use redemption.
+						if (
+							joined.kind === "made" &&
+							!joined.several &&
+							(await people.spendInvite({ link, person }, ctx)).kind !== "spent"
+						)
+							denied();
+						await allowed(person, ctx);
+						if (!known) await store.add({ issuer, sub, person, ...(display ? { display } : {}) }, ctx);
+					} catch (error) {
+						await sessions.revoke({ person, signIn: issued.signIn }, ctx);
+						throw error;
+					}
+					const open = `/w/${joined.path.map(encodeURIComponent).join("/")}${joined.thing ? `/t/${encodeURIComponent(joined.thing)}` : ""}`;
+					return { kind: "json", headers, value: { token: issued.token, open } };
+				});
+			} catch {
+				return { kind: "error", status: 403, headers };
+			}
 		},
 		"GET /start": async (req, ctx) => {
 			try {
@@ -279,6 +405,27 @@ export default defineFacet((host) => {
 				const mapping = async () => (await current()).find((x) => same({ issuer, sub }, x))?.person;
 				// Linking never issues a sign-in. A separate authenticated action commits the binding.
 				const mapped = await mapping();
+				if (a.link) {
+					if (mapped === (await (await ctx.get(People, {})).owner({}, ctx)).person) denied();
+					for (const [key, row] of joins) if (row.expires <= Date.now()) joins.delete(key);
+					if (joins.size >= 512) denied();
+					const join = random();
+					joins.set(join, {
+						link: a.link,
+						origin: req.origin,
+						issuer,
+						sub,
+						display,
+						token: a.token,
+						person: mapped,
+						expires: Date.now() + 300000,
+					});
+					return {
+						kind: "json",
+						headers,
+						value: { join, account: display || sub, provider: a.settings.label, known: !!mapped },
+					};
+				}
 				if (a.person) {
 					if (mapped) denied();
 					await allowed(a.person, ctx);
@@ -327,7 +474,26 @@ export default defineFacet((host) => {
  const query=location.search;history.replaceState(null,'',location.pathname);
  const state=new URLSearchParams(query).get('state');if(!/^[A-Za-z0-9_-]{43}$/.test(state))throw Error();const key='oidc.'+state;const proof=sessionStorage.getItem(key);sessionStorage.removeItem(key);if(!proof)throw Error();
  const res=await fetch('${base}finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,proof})});if(!res.ok)throw Error();
- const answer=await res.json();if(answer.ticket){sessionStorage.setItem('oidc.confirm',answer.ticket);location.replace(${js(personalUrl)});return}
+ const answer=await res.json();
+ if(answer.join){
+ const status=document.getElementById('status');
+ status.textContent=answer.provider+' · '+answer.account;
+ const text=document.createElement('p');text.textContent=answer.known?'Accept this invitation with your linked Pi account?':'Create a Pi account linked to this identity? If you already use Pi, connect this identity from your profile first.';
+ const name=document.createElement('input');name.placeholder='Your name in Pi';name.autocomplete='name';name.maxLength=200;name.hidden=answer.known;
+ const button=document.createElement('button');button.textContent='Accept invitation';button.id='start';
+ const cancel=document.createElement('a');cancel.href='/';cancel.textContent='Cancel';
+ status.after(text,name,button,cancel);
+ button.onclick=async()=>{
+ if(!answer.known&&!name.value.trim()){name.focus();return;}
+ if(localStorage.getItem(${js(SIGN_IN_STORAGE)})){text.textContent='Open your invitation in a private window.';return;}
+ button.disabled=true;
+ try{
+ const r=await fetch('${base}accept',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:answer.join,name:name.value.trim()})});
+ if(!r.ok)throw Error();const result=await r.json();
+ if(!result.token)throw Error();localStorage.setItem(${js(SIGN_IN_STORAGE)},result.token);location.replace(result.open);
+ }catch{text.textContent='Unable to accept. Reopen the invitation or ask the sender to check it.';}
+ };return;}
+ if(answer.ticket){sessionStorage.setItem('oidc.confirm',answer.ticket);location.replace(${js(personalUrl)});return}
  if(!answer.token)throw Error();localStorage.setItem(${js(SIGN_IN_STORAGE)},answer.token);location.replace('/');})().catch(()=>{${failure}})`,
 			),
 	};

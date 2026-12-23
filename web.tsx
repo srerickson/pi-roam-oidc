@@ -28,6 +28,7 @@ import {
 	type Save,
 	type Settings,
 } from "./contract.ts";
+import { invitationUrl } from "./invitations.ts";
 import { oidcAuthPlugin as plugin } from "./plugin.ts";
 import styles from "./screen.module.css";
 export default defineFacet((_, self) => {
@@ -68,7 +69,7 @@ function Screen({ globalSettings = false }: { globalSettings?: boolean }) {
 }
 type Handle = Held<typeof Account, typeof empty>;
 type Snapshot = Awaited<ReturnType<Handle["plain"]["read"]>>;
-type Page = "personal" | "provider" | "edit" | "accounts" | "mapping" | "details";
+type Page = "invite" | "personal" | "provider" | "edit" | "accounts" | "mapping" | "details";
 function Panel({ held, globalSettings }: { held: Handle; globalSettings: boolean }) {
 	const [page, setPage] = useState<Page>(globalSettings ? "provider" : "personal");
 	const [selected, select] = useState<Binding>();
@@ -168,6 +169,13 @@ function Panel({ held, globalSettings }: { held: Handle; globalSettings: boolean
 		)
 			void write((ctx) => api.remove(b, ctx));
 	}
+	if (current === "invite")
+		return (
+			<Stack align="stretch" gap="small">
+				{back("provider", "Provider")}
+				<Invitation settings={settings} />
+			</Stack>
+		);
 	if (current === "edit")
 		return (
 			<Stack align="stretch" gap="small">
@@ -278,6 +286,7 @@ function Panel({ held, globalSettings }: { held: Handle; globalSettings: boolean
 				<RowHeading>Administration</RowHeading>
 				<RowList>
 					<ValueRow label="Access" value="Invite only" />
+					{data.ready && <ActionRow label="Create OIDC invitation" onChoose={() => go("invite")} />}
 					<ValueRow label="Linked accounts" value={String(links.length)} onChoose={() => go("accounts")} />
 				</RowList>
 				<RowNote>Pi controls membership. Invite people through Pi before they connect an account.</RowNote>
@@ -366,6 +375,32 @@ function CopyRow({ label, value }: { label: string; value: string }) {
 			description={value}
 			control={<CopyButton aria-label={`Copy ${label}`} copiedLabel="Copied" value={value} />}
 		/>
+	);
+}
+function Invitation({ settings }: { settings: Settings }) {
+	const [input, setInput] = useState("");
+	const url = invitationUrl(settings.origin, input);
+	return (
+		<>
+			<RowHeading>Invite with {settings.label}</RowHeading>
+			<RowNote>
+				In the workspace’s Share menu, create a Pi invite link with the access you want to grant. Use a single-use
+				link for one person.
+			</RowNote>
+			<RowList>
+				<InputRow label="Pi invite link" value={input} onChange={setInput} />
+			</RowList>
+			{input && !url && <RowNote>Paste a Pi invite link from {settings.origin}.</RowNote>}
+			{url && (
+				<RowList>
+					<CopyRow label="OIDC invitation" value={url} />
+				</RowList>
+			)}
+			<RowNote>
+				Share the OIDC invitation privately. It contains the original invitation, so OIDC is optional. Both links
+				share the same expiration, use limits and revocation in Pi.
+			</RowNote>
+		</>
 	);
 }
 function Mapping({ settings, busy, add }: { settings: Settings; busy: boolean; add: (b: Binding) => void }) {

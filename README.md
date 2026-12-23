@@ -31,6 +31,14 @@ Pi Roam uses **one OIDC provider at a time**. Keep a native owner link available
 4. **Connect the owner first.** At the configured Pi origin, open **Profile → Linked accounts** or the **OpenID Connect** app (`/?app=roam.oidc.settings`). Choose **Connect** and sign in at the provider. Pi returns you directly to confirmation in the same tab. Check the Pi account and provider identity, then choose **Connect account** within five minutes. If already connected, test sign-in in a private window without closing your owner session.
 5. **Invite other people through Pi.** Each person accepts a native Pi invitation, then connects from their profile. Invitations and role assignment remain entirely in Pi. Signing in with the provider alone never grants membership. Only the machine owner or a person with a Pi role can link or sign in.
 
+## Experimental OIDC invitation onboarding
+
+1. Create a normal Pi invitation in the workspace’s Share menu. Prefer a single-use link with a short expiry and the minimum role needed.
+2. In **OpenID Connect → Provider settings → Create OIDC invitation**, paste the native invite URL from this Pi origin and copy the resulting OIDC invitation. The conversion happens locally.
+3. Send the link privately. The recipient opens it in a browser without a Pi session, signs in with the configured provider, checks the identity, supplies a Pi name if new, and chooses **Accept invitation** within five minutes. Pi opens the invited workspace or thing. Use a non-owner account. Existing Pi users without a binding should connect from their profile first to avoid creating a second person.
+
+This is optional onboarding, not OIDC enforcement: both URLs contain the same bearer invitation in their fragment. Revocation, expiration, use limit and permissions are shared. Pi validates the invite at acceptance. The plugin never grants roles itself. A new mapping is published only after winning a one-use redemption. Pi membership, consuming the invitation and saving the binding are separate writes. If interrupted after consumption, an owner may need to recover a membership without a binding; check People and Linked accounts before reissuing. No new callback registration is needed.
+
 ## Managing accounts
 
 - **Profile → Linked accounts** shows your connections. Disconnecting prevents future logins through that identity, not your current session. Keep another sign-in method available.
@@ -64,6 +72,6 @@ Keep an owner session or native owner link available. The upgrade preserves acco
 
 - The server uses `openid-client` with discovery and signature verification via JWKS, issuer/audience/time/nonce checks, random state and S256 PKCE. Providers must support HTTPS discovery, signed ID tokens, query-mode code responses and `client_secret_basic` or `client_secret_post`.
 - Each attempt lasts five minutes, can be consumed once and requires a separate secret held in the initiating tab's session storage. The callback removes the code from the browser address and completes by same-origin POST. Linking additionally requires confirmation by the original signed-in person. Restarting loses pending attempts. Use a single Pi server, allow browser storage, rate-limit public routes and omit callback query strings from proxy logs.
-- The plugin stores settings, an opaque vault reference and `(issuer, subject) → Pi person` bindings in a Pi document. No email inference, no user creation, no IdP tokens persisted. Remove obsolete mappings explicitly.
+- The plugin stores settings, an opaque vault reference and `(issuer, subject) → Pi person` bindings in a Pi document. No email inference, no user creation outside native invitation redemption, no IdP tokens persisted. Remove obsolete mappings explicitly.
 - Successful logins use native `SignIns.issue`. **Unlinking, disabling an IdP account or disabling the plugin does not revoke existing Pi sessions.** Use Pi's **End sign-ins** to revoke them. Native inactivity expiry applies. No IdP session polling or single logout.
 - The automated tests use an isolated Pi server, its real file vault and simulated discovery, token and JWKS endpoints. They do not require a real provider. Validate the actual browser redirect, provider consent and proxy configuration in your deployment.

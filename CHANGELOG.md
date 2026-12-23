@@ -1,3 +1,8 @@
+## [0.5.0-test.1]
+
+- Wrap a native Pi invitation in an optional OIDC sign-in and confirmation flow. Preserve Pi roles, revocation, limitations and workspace destination.
+- Keep disconnectable plugin bindings and native Pi sessions. No changes to stored settings or credentials.
+
 ## [0.4.0]
 
 - Separate profile connections, provider settings and owner-only linked account management. Add a discovery check and copyable URLs.
