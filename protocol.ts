@@ -75,7 +75,11 @@ export async function finish(a: Attempt, query: string, value: Uint8Array) {
 	const claims = result.claims();
 	if (!claims || claims.iss !== a.settings.issuer || !claims.sub || claims.sub.length > 255)
 		throw Error("Invalid identity");
-	return claims.sub;
+	// Optional display text only; an identifier is always the issuer and subject.
+	const display = [claims.email_verified === true ? claims.email : null, claims.name, claims.preferred_username].find(
+		(value): value is string => typeof value === "string" && !!value.trim() && value.length <= 200,
+	);
+	return { sub: claims.sub, display };
 }
 export class Attempts<T extends { state: string; proof: string }> {
 	private entries = new Map<string, { expires: number; value: T }>();

@@ -15,41 +15,67 @@ import {
 	useHeld,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
+import { profileRow } from "@earendil-works/pi-roam/v1/web/preferences";
 import { useEffect, useRef, useState } from "react";
-import { Account, App, type Binding, base, Connection, messages, type Save, type Settings } from "./contract.ts";
+import {
+	Account,
+	App,
+	type Binding,
+	base,
+	Connection,
+	messages,
+	personalUrl,
+	type Save,
+	type Settings,
+} from "./contract.ts";
+import { oidcAuthPlugin as plugin } from "./plugin.ts";
 import styles from "./screen.module.css";
 export default defineFacet((_, self) => {
 	self.contribute(Translations, messages.translations);
+	profileRow(self, { slot: "profile", part: plugin.id("linked-account"), component: ProfileLink });
 	thingPage(self, Connection, {
 		title: messages.message("title"),
 		icon: PublicIcon,
 		views: [],
 		configuration: true,
-		settings: { component: Screen },
+		settings: { component: GlobalSettings },
 	});
 	appView(self, { id: App, title: messages.message("title"), icon: PublicIcon, component: AppScreen });
 });
 const empty = [] as const;
+function ProfileLink() {
+	return <ValueRow Icon={PublicIcon} label="Linked accounts" value="OpenID Connect" href={personalUrl} />;
+}
+function GlobalSettings() {
+	return <Screen globalSettings />;
+}
 function AppScreen() {
 	return (
 		<div className={styles.view}>
 			<div className={styles.content}>
 				<RowList>
-					<ValueRow Icon={PublicIcon} label="OpenID Connect" description="Invite-only sign-in" />
+					<ValueRow Icon={PublicIcon} label="OpenID Connect" description="Sign-in methods" />
 				</RowList>
 				<Screen />
 			</div>
 		</div>
 	);
 }
-function Screen() {
+function Screen({ globalSettings = false }: { globalSettings?: boolean }) {
 	const hold = useHeld(Account, {}, empty);
-	if (hold.kind === "ready") return <Panel held={hold.held} />;
+	if (hold.kind === "ready") return <Panel held={hold.held} globalSettings={globalSettings} />;
 	return <RowNote>{hold.kind === "loading" ? "Loading…" : "OpenID Connect unavailable."}</RowNote>;
 }
 type Handle = Held<typeof Account, typeof empty>;
 type Snapshot = Awaited<ReturnType<Handle["plain"]["read"]>>;
-function Panel({ held }: { held: Handle }) {
+type Page = "personal" | "provider" | "edit" | "accounts" | "mapping" | "details";
+function Panel({ held, globalSettings }: { held: Handle; globalSettings: boolean }) {
+	const [page, setPage] = useState<Page>(globalSettings ? "provider" : "personal");
+	const [selected, select] = useState<Binding>();
+	function go(next: Page) {
+		setPage(next);
+		say("");
+	}
 	const action = useAction(held);
 	const api = held.plain;
 	const [data, set] = useState<Snapshot>();
@@ -79,7 +105,11 @@ function Panel({ held }: { held: Handle }) {
 	async function write(fn: Parameters<typeof action.run>[0]) {
 		say("");
 		const result = await action.run(fn);
-		if (result.kind === "done") await refresh("Saved.");
+		if (result.kind === "done") {
+			if (page === "edit") go("provider");
+			if (page === "mapping" || page === "details") go("accounts");
+			await refresh("Saved.");
+		}
 	}
 	async function confirmLink() {
 		const result = await action.run((ctx) => api.confirm({ ticket }, ctx));
@@ -87,7 +117,7 @@ function Panel({ held }: { held: Handle }) {
 			sessionStorage.removeItem("oidc.confirm");
 			await refresh("Account linked. Test sign-in in a private window before signing out here.");
 		} else {
-			say("Couldn’t confirm the link. Refresh to check its status, or start linking again.");
+			await refresh("Couldn’t confirm the link. Check your account and try again.");
 		}
 	}
 	async function link() {
@@ -96,7 +126,7 @@ function Panel({ held }: { held: Handle }) {
 			const a = r.value;
 			sessionStorage.removeItem("oidc.confirm");
 			sessionStorage.setItem(`oidc.${a.state}`, a.proof);
-			location.assign(a.url);
+			location.replace(a.url);
 		}
 	}
 	if (!data)
@@ -107,114 +137,225 @@ function Panel({ held }: { held: Handle }) {
 			</>
 		);
 	const { settings, links } = data.data;
-	const pending = data.pending[0];
 	const busy = action.pending;
+	const pending = data.pending[0];
 	const here = settings.origin === location.origin;
-	const mine = links.some((b) => b.person === data.person && b.issuer === settings.issuer);
+	const own = links.filter((b) => b.person === data.person);
+	const active = own.filter((b) => b.issuer === settings.issuer);
 	const label = settings.label || "OpenID Connect";
-	return (
-		<Stack align="stretch" gap="small">
-			{pending && (
-				<>
-					<RowHeading>Confirm this account</RowHeading>
-					<RowNote>
-						Check the issuer and subject below. Confirm within five minutes of returning from your provider.
-					</RowNote>
-					<RowList>
-						<ValueRow label={pending.issuer} description={pending.sub} />
-						<ActionRow label="Link to my Pi account" disabled={busy} onChoose={confirmLink} />
-					</RowList>
-				</>
-			)}
-			{expired && (
-				<RowNote>The confirmation expired or is no longer available. Start linking again in this tab.</RowNote>
-			)}
-			<RowList>
-				<ValueRow label="Sign-in provider" value={settings.label || "Not configured"} />
-				{mine && <ValueRow label="Your Pi account" value="Linked" />}
-				<ActionRow
-					label={
-						pending
-							? "Restart account linking"
-							: mine
-								? `Link another ${label} account`
-								: `Link my ${label} account`
-					}
-					disabled={busy || !data.ready || !here}
-					onChoose={link}
-				/>
-				{data.ready && !here && <ActionRow label={`Open Pi at ${settings.origin}`} href={`${settings.origin}/`} />}
-				{data.ready && (
-					<ValueRow label="Sign-in page" description={settings.origin + base} href={settings.origin + base} />
-				)}
-			</RowList>
-			{data.ready && !here && (
-				<RowNote>
-					You’re at {location.origin}. To link, open Pi at {settings.origin}, sign in as the same person and reopen
-					OpenID Connect. The address and port must match the saved Pi origin.
-				</RowNote>
-			)}
-			{data.ready && here && !pending && (
-				<RowNote>
-					After signing in with {label}, return to Pi and reopen OpenID Connect in this same tab to confirm within
-					five minutes.
-				</RowNote>
-			)}
+	const name = (b: Binding) => data.names.find((n) => n.person === b.person)?.name || "Pi member";
+	const current = data.admin ? page : "personal";
+	const feedback = (
+		<>
 			<ErrorLine text={action.error} />
 			{note && (
 				<RowNote>
 					<output>{note}</output>
 				</RowNote>
 			)}
-			{!data.ready && (
-				<RowNote>
-					{data.admin
-						? "Save your provider credentials to enable invite-only sign-in."
-						: "The owner hasn’t finished setting up sign-in."}
-				</RowNote>
-			)}
-			{data.admin && (
+		</>
+	);
+	const back = (to: Page, text: string) => (
+		<RowList>
+			<ActionRow label={`‹ ${text}`} disabled={busy} onChoose={() => go(to)} />
+		</RowList>
+	);
+	function disconnect(b: Binding) {
+		if (
+			confirm(
+				"Disconnect this account? Existing Pi sessions will remain active. Make sure you have another way to sign in.",
+			)
+		)
+			void write((ctx) => api.remove(b, ctx));
+	}
+	if (current === "edit")
+		return (
+			<Stack align="stretch" gap="small">
+				{back("provider", "Provider")}
 				<Editor
 					key={JSON.stringify([settings, data.clientId])}
-					busy={busy}
 					initial={settings}
+					busy={busy}
 					clientId={data.clientId}
 					save={(s) => write((ctx) => api.save(s, ctx)).finally(() => s.secret.fill(0))}
 				/>
-			)}
-			<RowHeading>{data.admin ? "Account mappings" : "My linked accounts"}</RowHeading>
-			<RowList>
-				<CopyRow label="Your Pi person ID" value={data.person} />
-			</RowList>
-			{links.map((b) => (
-				<RowList key={JSON.stringify(b)}>
-					<ValueRow label={b.issuer} description={`Subject: ${b.sub}`} />
-					{data.admin && <ValueRow label="Pi person ID" description={b.person} />}
+				{feedback}
+			</Stack>
+		);
+	if (current === "mapping")
+		return (
+			<Stack align="stretch" gap="small">
+				{back("accounts", "Linked accounts")}
+				<Mapping settings={settings} busy={busy} add={(b) => write((ctx) => api.map(b, ctx))} />
+				{feedback}
+			</Stack>
+		);
+	if (current === "details" && selected)
+		return (
+			<Stack align="stretch" gap="small">
+				{back("accounts", "Linked accounts")}
+				<RowHeading>{name(selected)}</RowHeading>
+				<RowList>
+					<CopyRow label="Pi person ID" value={selected.person} />
+					<CopyRow label="Issuer" value={selected.issuer} />
+					<CopyRow label="Subject" value={selected.sub} />
+					<ActionRow danger label="Disconnect account" disabled={busy} onChoose={() => disconnect(selected)} />
+				</RowList>
+				<RowNote>Use Pi’s End sign-ins to revoke existing sessions.</RowNote>
+				{feedback}
+			</Stack>
+		);
+	if (current === "accounts")
+		return (
+			<Stack align="stretch" gap="small">
+				{back("provider", "Provider")}
+				<RowHeading>Linked accounts</RowHeading>
+				{!links.length && (
+					<RowNote>
+						No linked accounts yet. Invite people through Pi, then ask them to connect from their profile.
+					</RowNote>
+				)}
+				<RowList>
+					{links.map((b) => (
+						<ValueRow
+							key={JSON.stringify(b)}
+							label={name(b)}
+							description={b.display || b.issuer}
+							value={b.issuer === settings.issuer && data.ready ? label : "Inactive"}
+							onChoose={() => {
+								select(b);
+								go("details");
+							}}
+						/>
+					))}
+				</RowList>
+				{data.ready && (
+					<>
+						<RowHeading>Advanced</RowHeading>
+						<RowList>
+							<ActionRow label="Map an existing Pi person manually" onChoose={() => go("mapping")} />
+						</RowList>
+					</>
+				)}
+				{feedback}
+			</Stack>
+		);
+	if (current === "provider")
+		return (
+			<Stack align="stretch" gap="small">
+				{!globalSettings && back("personal", "My sign-in methods")}
+				<RowList>
+					<ValueRow label="Provider" value={settings.label || "Not configured"} />
+					<ValueRow
+						label="Status"
+						value={data.ready ? "Configured" : settings.issuer ? "Credentials required" : "Disabled"}
+					/>
+					<ActionRow label={settings.issuer ? "Edit provider" : "Set up provider"} onChoose={() => go("edit")} />
+					{data.ready && (
+						<ActionRow
+							label="Check provider discovery"
+							disabled={busy}
+							onChoose={async () => {
+								say("");
+								const r = await action.run((ctx) => api.discover({}, ctx));
+								if (r.kind === "done")
+									say("Discovery succeeded. Test sign-in separately to verify the credentials.");
+							}}
+						/>
+					)}
+				</RowList>
+				{feedback}
+				{data.ready && (
+					<>
+						<RowHeading>Sign-in</RowHeading>
+						<RowList>
+							<CopyRow label="Sign-in URL" value={settings.origin + base} />
+							<CopyRow label="Callback URL" value={`${settings.origin}${base}callback`} />
+							<ActionRow label="My sign-in methods" href={personalUrl} />
+						</RowList>
+					</>
+				)}
+				<RowHeading>Administration</RowHeading>
+				<RowList>
+					<ValueRow label="Access" value="Invite only" />
+					<ValueRow label="Linked accounts" value={String(links.length)} onChoose={() => go("accounts")} />
+				</RowList>
+				<RowNote>Pi controls membership. Invite people through Pi before they connect an account.</RowNote>
+			</Stack>
+		);
+	if (pending)
+		return (
+			<Stack align="stretch" gap="small">
+				<RowHeading>Connect {label}?</RowHeading>
+				<RowList>
+					<ValueRow label="Pi account" value={name(pending)} />
+					<ValueRow label={pending.display || label} description={pending.issuer} />
+					{!pending.display && <ValueRow label="Account identifier" description={pending.sub} />}
+					<ActionRow label="Connect account" disabled={busy} onChoose={confirmLink} />
 					<ActionRow
-						danger
-						label="Unlink account"
+						label="Cancel"
 						disabled={busy}
-						onChoose={() => {
-							if (confirm("Remove this mapping? Existing sessions stay active."))
-								void write((ctx) => api.remove(b, ctx));
+						onChoose={async () => {
+							const result = await action.run((ctx) => api.cancel({ ticket }, ctx));
+							if (result.kind !== "done") return;
+							sessionStorage.removeItem("oidc.confirm");
+							await refresh("Link cancelled.");
 						}}
 					/>
 				</RowList>
-			))}
-			{links.length > 0 && (
-				<RowNote>Unlinking prevents future logins. Use Pi’s End sign-ins to revoke existing sessions.</RowNote>
-			)}
-			{data.admin && data.ready && (
-				<Mapping
-					key={settings.issuer}
-					settings={settings}
-					busy={busy}
-					add={(b) => write((ctx) => api.map(b, ctx))}
-				/>
-			)}
+				<RowNote>Confirm within five minutes. Only connect an account you control.</RowNote>
+				{feedback}
+			</Stack>
+		);
+	return (
+		<Stack align="stretch" gap="small">
+			{expired && <RowNote>Confirmation is no longer available. Start again to connect.</RowNote>}
 			<RowList>
-				<ActionRow label="Refresh" disabled={busy} onChoose={() => refresh()} />
+				<ValueRow
+					label={label}
+					value={!data.ready ? "Not configured" : active.length ? "Connected" : "Not connected"}
+				/>
+				{data.ready && here && !active.length && (
+					<ActionRow label={`Connect ${label}`} disabled={busy} onChoose={link} />
+				)}
+				{data.ready && !here && (
+					<ActionRow label={`Open Pi at ${settings.origin}`} href={settings.origin + personalUrl} />
+				)}
 			</RowList>
+			{data.ready && !here && (
+				<RowNote>Connect from the configured Pi address. You may need to sign in there first.</RowNote>
+			)}
+			{!data.ready && (
+				<RowNote>
+					{data.admin
+						? "Set up the provider before connecting your account."
+						: "Your Pi owner hasn’t configured sign-in yet."}
+				</RowNote>
+			)}
+			{feedback}
+			{own.map((b) => (
+				<RowList key={JSON.stringify(b)}>
+					<ValueRow
+						label={b.display || name(b)}
+						description={b.issuer}
+						value={b.issuer !== settings.issuer || !data.ready ? "Inactive" : undefined}
+					/>
+					<ActionRow danger disabled={busy} label="Disconnect" onChoose={() => disconnect(b)} />
+				</RowList>
+			))}
+			{data.ready && here && active.length > 0 && (
+				<RowList>
+					<ActionRow label={`Connect another ${label} account`} disabled={busy} onChoose={link} />
+				</RowList>
+			)}
+			{data.admin && (
+				<>
+					<RowHeading>Administration</RowHeading>
+					<RowList>
+						<ValueRow label="Provider settings" onChoose={() => go("provider")} />
+					</RowList>
+				</>
+			)}
 		</Stack>
 	);
 }

@@ -7,7 +7,7 @@ import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
 import { type HttpRequest, OneThing } from "@earendil-works/pi-roam/v1/server";
 import { SignInProviders, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { owner, person, testServer } from "@earendil-works/pi-roam/v1/testing";
-import { Account, base } from "../contract.ts";
+import { Account, base, personalUrl } from "../contract.ts";
 import { fixture, issuer } from "./provider.ts";
 
 test("Pi routes, owner configuration, invite-only mapping and isolation", async (t) => {
@@ -100,6 +100,12 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 				assert.ok(response.kind === "json" || response.kind === "error");
 				return response;
 			}, context);
+		await server.host.root(async (ctx) => {
+			const callback = await routes["GET /callback"](request, ctx);
+			assert.equal(callback.kind, "html");
+			assert.ok(callback.body.includes(`location.replace(${JSON.stringify(personalUrl)})`));
+			assert.ok(callback.body.includes("sessionStorage.setItem('oidc.confirm'"));
+		}, context);
 		const a = await start();
 		assert.equal((await finish({ ...a, proof: "bad" })).status, 403);
 		const login = await finish(a);
@@ -125,7 +131,18 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		model.wrongKey = true;
 		assert.equal((await finish(await start())).status, 403);
 		model.wrongKey = false;
-		model.claims = { sub: "second" };
+		model.claims = { sub: "second", email_verified: true, email: "account@example.org" };
+		const abandoned = await finish(
+			await admin.root(async (ctx) => (await ctx.get(Account, {})).begin({ origin: settings.origin }, ctx), context),
+		);
+		assert.equal(abandoned.kind, "json");
+		await admin.root(async (ctx) => {
+			const api = await ctx.get(Account, {});
+			await api.discover({}, ctx);
+			const cancel = abandoned.value as { ticket: string };
+			await api.cancel(cancel, ctx);
+			await assert.rejects(api.confirm(cancel, ctx));
+		}, context);
 		const linking = await admin.root(
 			async (ctx) => (await ctx.get(Account, {})).begin({ origin: settings.origin }, ctx),
 			context,
@@ -133,10 +150,20 @@ test("Pi routes, owner configuration, invite-only mapping and isolation", async 
 		const linked = await finish(linking);
 		assert.equal(linked.kind, "json");
 		const { ticket } = linked.value as { ticket: string };
+		await other.root(async (ctx) => {
+			const api = await ctx.get(Account, {});
+			await assert.rejects(api.discover({}, ctx));
+			await api.cancel({ ticket }, ctx);
+			assert.deepEqual((await api.read({ ticket }, ctx)).pending, []);
+		}, context);
 		await admin.root(async (ctx) => {
 			const api = await ctx.get(Account, {});
 			assert.equal((await api.read({ ticket }, ctx)).pending[0].sub, "second");
+			assert.equal((await api.read({ ticket }, ctx)).pending[0].display, "account@example.org");
 			await api.confirm({ ticket }, ctx);
+			const saved = await api.read({ ticket: "" }, ctx);
+			assert.equal(saved.names[0].person, primary.person);
+			assert.equal(saved.data.links.find((x) => x.sub === "second")?.display, "account@example.org");
 			await assert.rejects(api.confirm({ ticket }, ctx));
 			await api.remove({ ...binding, sub: "second" }, ctx);
 		}, context);
@@ -200,4 +227,14 @@ test("upgrade from environment-based configuration requires vault setup", () => 
 		clientId: "",
 		token: "",
 	});
+});
+
+test("upgrade from 0.3 preserves vault reference and existing bindings without display metadata", () => {
+	const previous = {
+		settings: { origin: "https://pi.example", issuer, label: "Test" },
+		links: [{ issuer, sub: "test", person: "owner" }],
+		clientId: "testing",
+		token: "opaque-reference",
+	};
+	assert.deepEqual(Stored.migrate(previous, 3, context), previous);
 });

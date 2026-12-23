@@ -20,7 +20,7 @@ Run the last command against the intended, running Pi. Keep the source folder in
 
 Pi Roam uses **one OIDC provider at a time**. Keep a native owner link available while setting it up.
 
-1. Sign in as the owner and open **OpenID Connect** in Pi's apps. Enter the Pi HTTPS origin without a trailing slash (for example, `https://pi.example.org`), a display name, and the exact `issuer` from the provider's discovery document. For Google, use `https://accounts.google.com`. For Pocket ID, use your instance's issuer, for example `https://id.example.org`.
+1. Sign in as the owner and open **Global Settings → OpenID Connect → Set up provider**. You can also reach **Provider settings** from the OpenID Connect app. Enter the Pi HTTPS origin without a trailing slash (for example, `https://pi.example.org`), a display name, and the exact `issuer` from the provider's discovery document. For Google, use `https://accounts.google.com`. For Pocket ID, use your instance's issuer, for example `https://id.example.org`.
 2. Register a **confidential web client** with your provider. Enable authorization code flow, S256 PKCE and the `openid` scope. Copy the callback from the app into the client's authorized redirect URIs. For the example origin, it is:
 
    ```text
@@ -28,8 +28,19 @@ Pi Roam uses **one OIDC provider at a time**. Keep a native owner link available
    ```
 
 3. Enter the **Client ID** and **Client secret** in the same form and choose **Save configuration**. No environment variables or service restart are needed. Only use a trusted issuer: its discovered token endpoint receives the secret.
-4. **Link the owner first.** At the configured Pi origin, with an existing Pi session, press **Link my … account**. Authenticate with the IdP. Follow the return link and reopen **OpenID Connect** in the same tab. Verify the issuer and subject, then confirm within five minutes. Test sign-in in a separate private window before relying on it.
-5. **Invite other people through Pi.** They redeem the invite, then follow the same linking steps. Alternatively, the owner can map an existing person's Pi ID (shown in their app) to a verified issuer and exact `sub` for this client. Never substitute an email or display name. Only the machine owner or a person with a Pi role may link or sign in. A binding cannot overwrite another person's. Remove a mapping before changing it.
+4. **Connect the owner first.** At the configured Pi origin, open **Profile → Linked accounts** or the **OpenID Connect** app (`/?app=roam.oidc.settings`). Choose **Connect** and sign in at the provider. Pi returns you directly to confirmation in the same tab. Check the Pi account and provider identity, then choose **Connect account** within five minutes. If already connected, test sign-in in a private window without closing your owner session.
+5. **Invite other people through Pi.** Each person accepts a native Pi invitation, then connects from their profile. Invitations and role assignment remain entirely in Pi. Signing in with the provider alone never grants membership. Only the machine owner or a person with a Pi role can link or sign in.
+
+## Managing accounts
+
+- **Profile → Linked accounts** shows your connections. Disconnecting prevents future logins through that identity, not your current session. Keep another sign-in method available.
+- **Global Settings → OpenID Connect** shows provider status, discovery and copyable URLs. Discovery checks the issuer metadata, not the client secret. Use **Edit provider** for credentials or to disable OIDC.
+- **Provider settings → Linked accounts** is the owner’s list of connected identities, by Pi name. Select an entry for details or to disconnect it. Manual mapping is an advanced option for a known Pi person ID and an independently verified exact subject (`sub`); do not substitute an email. A binding cannot overwrite another person's.
+- If a signed ID token includes a verified email, name or username, a new link may save it for display only. No extra scopes are requested. Otherwise confirmation shows the subject; existing links without a display label use the Pi name. Identity matching always uses issuer and subject, never a display label.
+
+## Upgrading from 0.3
+
+Provider settings, vault references and existing mappings carry over. There is no need to reconnect. Start any unfinished login or connection again after applying the update.
 
 ## Primary sign-in and fallback
 

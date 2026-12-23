@@ -16,7 +16,7 @@ import {
 import { Http, type HttpResponse, OneThing, People, RolePersons, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SignInProviders, type SignInRoute, SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
-import { Account, Binding, base, ClientId, Connection, messages, Save, Settings } from "./contract.ts";
+import { Account, Binding, base, ClientId, Connection, messages, personalUrl, Save, Settings } from "./contract.ts";
 import { oidcAuthPlugin as p } from "./plugin.ts";
 import { type Attempt, Attempts, bind, configure, finish, random, same, start, validate } from "./protocol.ts";
 
@@ -27,9 +27,11 @@ async function connection(ctx: Ctx) {
 	return id || denied();
 }
 export const Stored = p.document("configuration", {
-	version: 3,
+	version: 4,
 	schema: PrivateData,
 	migrate(old, from) {
+		if (from === 3)
+			return old as unknown as { settings: Settings; links: Binding[]; clientId: string; token: string };
 		if (from === 2)
 			return { ...(old as unknown as { settings: Settings; links: Binding[] }), clientId: "", token: "" };
 		if (from !== 1) throw Error("Unsupported configuration version");
@@ -51,7 +53,7 @@ export const Stored = p.document("configuration", {
 	initial: () => ({ clientId: "", token: "", settings: { origin: "", issuer: "", label: "" }, links: [] }),
 });
 const Store = p.local("store", {
-	version: 3,
+	version: 4,
 	params: {},
 	members: { data: PrivateData, save: method(Save), add: method(Binding), remove: method(Binding) },
 });
@@ -176,14 +178,28 @@ export default defineFacet((host) => {
 				const all = await admin(ctx);
 				const { settings, links, token, clientId } = await until(store.data, () => true, ctx);
 				const b = proposal(ticket, token);
+				const visible = links.filter((x) => all || x.person === person);
+				const names = [];
+				for (const id of new Set([person, ...visible.map((b) => b.person)])) {
+					const row = await people.named({ person: id }, ctx);
+					names.push({ person: id, name: row?.name || (id === person ? "You" : "Former member") });
+				}
 				return {
 					admin: all,
+					names,
 					person,
 					pending: b ? [b] : [],
 					ready: !!token,
 					clientId: all ? clientId : "",
-					data: { settings, links: links.filter((x) => all || x.person === person) },
+					data: { settings, links: visible },
 				};
+			},
+			discover: async (_, ctx) => {
+				if (!(await admin(ctx))) denied();
+				const { settings, clientId, token } = await until(store.data, () => true, ctx);
+				if (!token) denied();
+				await configure(settings, clientId);
+				return null;
 			},
 			save: async (input, ctx) => {
 				try {
@@ -196,7 +212,7 @@ export default defineFacet((host) => {
 			map: async (b, ctx) => {
 				if (!(await admin(ctx))) denied();
 				await allowed(b.person, ctx);
-				return store.add(b, ctx);
+				return store.add({ issuer: b.issuer, sub: b.sub, person: b.person }, ctx);
 			},
 			remove: async (b, ctx) => {
 				if (b.person !== person && !(await admin(ctx))) denied();
@@ -205,6 +221,10 @@ export default defineFacet((host) => {
 			begin: async ({ origin }, ctx) => {
 				await allowed(person, ctx);
 				return begin(origin, ctx, person);
+			},
+			cancel: async ({ ticket }) => {
+				if (pending.get(ticket)?.binding.person === person) pending.delete(ticket);
+				return null;
 			},
 			confirm: async ({ ticket }, ctx) => {
 				const b = proposal(ticket, (await until(store.data, () => true, ctx)).token) ?? denied();
@@ -250,7 +270,7 @@ export default defineFacet((host) => {
 					return links;
 				};
 				await current();
-				const sub = await withSecret(
+				const { sub, display } = await withSecret(
 					await ctx.get(Secrets, {}),
 					{ thing: await connection(ctx), token: a.token },
 					(value) => finish(a, input.query, value),
@@ -267,7 +287,7 @@ export default defineFacet((host) => {
 					const ticket = random();
 					pending.set(ticket, {
 						token: a.token,
-						binding: { issuer, sub, person: a.person },
+						binding: { issuer, sub, person: a.person, ...(display ? { display } : {}) },
 						expires: Date.now() + 300000,
 					});
 					return { kind: "json", headers, value: { ticket } };
@@ -307,7 +327,7 @@ export default defineFacet((host) => {
  const query=location.search;history.replaceState(null,'',location.pathname);
  const state=new URLSearchParams(query).get('state');if(!/^[A-Za-z0-9_-]{43}$/.test(state))throw Error();const key='oidc.'+state;const proof=sessionStorage.getItem(key);sessionStorage.removeItem(key);if(!proof)throw Error();
  const res=await fetch('${base}finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,proof})});if(!res.ok)throw Error();
- const answer=await res.json();if(answer.ticket){sessionStorage.setItem('oidc.confirm',answer.ticket);document.getElementById('status').textContent='Return to Pi and open the OpenID Connect app in this tab to confirm the link within five minutes.';return}
+ const answer=await res.json();if(answer.ticket){sessionStorage.setItem('oidc.confirm',answer.ticket);location.replace(${js(personalUrl)});return}
  if(!answer.token)throw Error();localStorage.setItem(${js(SIGN_IN_STORAGE)},answer.token);location.replace('/');})().catch(()=>{${failure}})`,
 			),
 	};

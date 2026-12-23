@@ -1,3 +1,9 @@
+## [0.4.0]
+
+- Separate profile connections, provider settings and owner-only linked account management. Add a discovery check and copyable URLs.
+- Return directly to authenticated confirmation after linking. Support cancellation and optional signed display metadata without changing identity matching.
+- Preserve 0.3 settings, credentials and bindings. Membership still requires a native Pi invitation or an existing eligible account.
+
 ## [0.3.0]
 
 - Configure the client ID and write-only client secret in OpenID Connect. The secret is encrypted by Pi's native vault; rotation requires no restart.
