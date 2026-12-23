@@ -23,3 +23,17 @@
 	align-self: stretch;
 	margin-block-start: var(--semantic-dimension-space-gap-medium);
 }
+
+/* Pi mounts Share parts before People. Move only our visible part below People,
+   keeping the native link section and its following controls together. */
+[data-things-share-actions]:has(> [data-share-part] > .invite) {
+	/* biome-ignore lint/correctness/noUnknownProperty: CSS Display 4 keeps tab order aligned with visual order in supporting browsers. */
+	reading-flow: flex-visual;
+}
+[data-things-share-actions] > [data-share-part]:has(> .invite) {
+	order: 1;
+}
+[data-things-share-actions] > [data-share-part]:has(> .invite) ~ [data-things-share-links],
+[data-things-share-actions] > [data-share-part]:has(> .invite) ~ [data-things-share-links] ~ * {
+	order: 2;
+}

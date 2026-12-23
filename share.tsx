@@ -64,7 +64,7 @@ function InviteForm(props: InviteProps) {
 	const { info } = held.held.data;
 	const destination = placed ? names.thing(placed.kind, placed.name) : names.place(info.kind, info.name);
 	return (
-		<Stack align="stretch" gap="small">
+		<Stack className={styles.invite} align="stretch" gap="small">
 			<Stack align="center" direction="row" gap="auto" wrap="wrap">
 				<Heading level={3} size={5}>
 					Invite with {label}
